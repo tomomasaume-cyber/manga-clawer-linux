@@ -186,8 +186,15 @@ function resolveGitHubDownloadInfo(assets, platform = process.platform, arch = p
     return null;
   }
 
-  // Linux
-  const linuxAsset = assets.find((a) => a.name.endsWith('.AppImage') || a.name.endsWith('.deb'));
+  // Linux: ưu tiên AppImage (tự cập nhật được), sau đó .deb; chọn đúng kiến trúc CPU.
+  const archRe = arch === 'arm64' ? /arm64|aarch64/i : /x64|x86_64|amd64/i;
+  const otherArchRe = arch === 'arm64' ? /x64|x86_64|amd64/i : /arm64|aarch64/i;
+  const pickLinux = (ext) =>
+    assets.find((a) => a.name.endsWith(ext) && archRe.test(a.name)) ||
+    assets.find((a) => a.name.endsWith(ext) && !otherArchRe.test(a.name));
+  const linuxAsset = (process.env.APPIMAGE ? pickLinux('.AppImage') : null) ||
+    pickLinux('.deb') ||
+    pickLinux('.AppImage');
   if (linuxAsset) {
     return {
       url: linuxAsset.browser_download_url,
@@ -333,6 +340,34 @@ async function installUpdate(filePath) {
       await execFileAsync('hdiutil', ['detach', mountPoint, '-quiet']).catch(() => {});
       throw err;
     }
+  }
+
+  if (platform === 'linux') {
+    // AppImage: thay thế file AppImage đang chạy rồi khởi động lại.
+    const currentAppImage = process.env.APPIMAGE;
+    if (filePath.endsWith('.AppImage') && currentAppImage && fs.existsSync(currentAppImage)) {
+      const tmpTarget = `${currentAppImage}.new-${Date.now()}`;
+      try {
+        fs.copyFileSync(filePath, tmpTarget);
+        fs.chmodSync(tmpTarget, 0o755);
+        fs.renameSync(tmpTarget, currentAppImage);
+        app.relaunch({ execPath: currentAppImage, args: process.argv.slice(1) });
+        app.exit(0);
+        return { action: 'relaunched' };
+      } catch (err) {
+        // Không có quyền ghi vào thư mục chứa AppImage → để người dùng tự thay thế.
+        try { fs.rmSync(tmpTarget, { force: true }); } catch {}
+        try { fs.chmodSync(filePath, 0o755); } catch {}
+        shell.showItemInFolder(filePath);
+        return { action: 'opened_folder', filePath, fallback: true, error: String(err?.message || err) };
+      }
+    }
+    // .deb hoặc không chạy từ AppImage: mở thư mục chứa file để người dùng tự cài.
+    if (filePath.endsWith('.AppImage')) {
+      try { fs.chmodSync(filePath, 0o755); } catch {}
+    }
+    shell.showItemInFolder(filePath);
+    return { action: 'opened_folder', filePath };
   }
 
   throw new Error(`Nền tảng không hỗ trợ: ${platform}`);

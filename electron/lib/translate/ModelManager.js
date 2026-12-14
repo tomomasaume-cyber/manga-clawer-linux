@@ -16,10 +16,7 @@ function getDefaultModelDir() {
   if (app && typeof app.getPath === 'function') {
     return path.join(app.getPath('userData'), 'models');
   }
-  const os = require('os');
-  const baseDir = process.platform === 'win32'
-    ? path.join(process.env.APPDATA || os.homedir(), 'manga-crawler')
-    : path.join(os.homedir(), 'Library/Application Support/manga-crawler');
+  const baseDir = require('../shared/platformPaths').getFallbackUserDataDir();
   return path.join(baseDir, 'models');
 }
 

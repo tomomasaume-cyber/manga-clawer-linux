@@ -1,0 +1,20 @@
+# AppArmor profile cho Manga Crawler (AppImage) trên Ubuntu 24.04+.
+#
+# Ubuntu 24.04+ bật kernel.apparmor_restrict_unprivileged_userns=1, khiến sandbox
+# của Chromium/Electron trong AppImage không tạo được user namespace và app bị abort
+# ("The SUID sandbox helper binary was found, but is not configured correctly").
+# Profile này chỉ cấp quyền `userns` cho binary của app (giống profile của VS Code,
+# Obsidian...), sandbox Chromium vẫn được giữ nguyên.
+#
+# Cài đặt:
+#   sudo cp build/linux/apparmor-manga-crawler /etc/apparmor.d/manga-crawler
+#   sudo apparmor_parser -r /etc/apparmor.d/manga-crawler
+abi <abi/4.0>,
+include <tunables/global>
+
+profile manga-crawler "/{tmp/.mount_manga*,tmp/appimage_extracted_*,opt/MangaCrawler}/manga-crawler" flags=(unconfined) {
+  userns,
+
+  # Site-specific additions and overrides. See local/README for details.
+  include if exists <local/manga-crawler>
+}

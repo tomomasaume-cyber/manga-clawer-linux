@@ -7,10 +7,9 @@
 
 const { BrowserWindow, app } = require('electron');
 
-const DEFAULT_USER_AGENT =
-  process.platform === 'darwin'
-    ? 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
-    : 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const { getDefaultChromeUserAgent } = require('../shared/platformPaths');
+
+const DEFAULT_USER_AGENT = getDefaultChromeUserAgent();
 
 function getBrowserUserAgent() {
   try {

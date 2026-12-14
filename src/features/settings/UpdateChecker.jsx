@@ -139,6 +139,7 @@ export default function UpdateChecker({
   }, [downloadedPath, setState, setError, setCheckResult, t]);
 
   const isWindows = checkResult?.platform === 'win32';
+  const isLinux = checkResult?.platform === 'linux';
 
   return (
     <div className="space-y-3">
@@ -327,7 +328,7 @@ export default function UpdateChecker({
           )}
           {!isWindows && (
             <p className="text-xs text-on-surface-variant">
-              {t('update.macNote')}
+              {isLinux ? t('update.linuxNote') : t('update.macNote')}
             </p>
           )}
           <button

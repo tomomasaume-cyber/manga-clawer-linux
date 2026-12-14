@@ -734,10 +734,7 @@ async function fetchChaptersFromApi(titleId, fullSlug, lang = 'en', uiLog = noop
   const { BrowserWindow, app } = require('electron');
   const { isCloudflareChallengePage, BROWSER_USER_AGENT } = require('../../renderedFetch');
 
-  const defaultPlatformUa =
-    process.platform === 'darwin'
-      ? 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
-      : 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+  const defaultPlatformUa = require('../../../shared/platformPaths').getDefaultChromeUserAgent();
   const ua = BROWSER_USER_AGENT || app?.userAgentFallback || defaultPlatformUa;
 
   let win = null;

@@ -4,7 +4,7 @@
  * Binaries are bundled in extraResources:
  *   {resourcesPath}/upscale/{platform-dir}/{binary-name}[.exe]
  *
- * Platform dirs: win-x64, mac-x64, mac-arm64
+ * Platform dirs: win-x64, mac-x64, mac-arm64, linux-x64
  */
 const path = require('path');
 const fs = require('fs');
@@ -30,7 +30,7 @@ class BinaryManager {
     const arch = process.arch;
     if (platform === 'win32') return 'win-x64';
     if (platform === 'darwin') return arch === 'arm64' ? 'mac-arm64' : 'mac-x64';
-    // Linux fallback (not officially supported yet)
+    // Linux: linux-x64 (NCNN-Vulkan bản 'ubuntu')
     return `${platform}-${arch}`;
   }
 

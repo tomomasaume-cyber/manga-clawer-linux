@@ -102,6 +102,7 @@ export default function KindleGenCompilerCard({ disabled, className = '' }) {
   const isMac =
     compilerStatus?.platform === 'darwin' ||
     (typeof navigator !== 'undefined' && navigator.userAgent.toLowerCase().includes('mac'));
+  const isLinux = compilerStatus?.platform === 'linux';
 
   return (
     <div
@@ -255,6 +256,14 @@ export default function KindleGenCompilerCard({ disabled, className = '' }) {
                   'Cần có KindleGen (Amazon) hoặc Calibre (ebook-convert) để biên dịch sách .mobi cho Kindle đời cũ.'
                 )}
           </p>
+          {isLinux && (
+            <p className="text-[11px] text-on-surface-variant leading-relaxed">
+              {t(
+                'ebookStudio.converter.linuxCalibreHint',
+                'Trên Linux, khuyến nghị cài Calibre (vd. `sudo apt install calibre`); app tự nhận diện ebook-convert trong PATH hoặc /opt/calibre. KindleGen Linux là bản 32-bit, cần thư viện i386.'
+              )}
+            </p>
+          )}
 
           <div className="flex items-center gap-2 pt-0.5">
             {isMac ? (

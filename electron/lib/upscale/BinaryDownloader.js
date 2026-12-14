@@ -18,6 +18,7 @@ const ENGINES = [
       'win-x64': 'windows',
       'mac-x64': 'macos',
       'mac-arm64': 'macos',
+      'linux-x64': ['linux', 'ubuntu'],
     },
   },
   {
@@ -28,6 +29,7 @@ const ENGINES = [
       'win-x64': 'windows',
       'mac-x64': 'macos',
       'mac-arm64': 'macos',
+      'linux-x64': ['linux', 'ubuntu'],
     },
   },
   {
@@ -38,6 +40,7 @@ const ENGINES = [
       'win-x64': 'windows',
       'mac-x64': 'macos',
       'mac-arm64': 'macos',
+      'linux-x64': ['linux', 'ubuntu'],
     },
   },
 ];
@@ -154,9 +157,11 @@ async function downloadEngine(engineId, options = {}) {
       throw new Error(`No asset keyword for platform: ${platform}`);
     }
 
+    // Một nền tảng có thể có nhiều tên gói (vd. waifu2x đổi 'ubuntu' → 'linux' từ 2025).
+    const keywords = (Array.isArray(assetKeyword) ? assetKeyword : [assetKeyword]).map((k) => k.toLowerCase());
     const asset = release.assets.find((a) => {
       const name = a.name.toLowerCase();
-      return name.includes(assetKeyword.toLowerCase()) && (name.endsWith('.zip') || name.endsWith('.tar.gz'));
+      return keywords.some((k) => name.includes(k)) && (name.endsWith('.zip') || name.endsWith('.tar.gz'));
     });
 
     if (!asset) {

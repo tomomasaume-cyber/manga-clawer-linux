@@ -76,8 +76,21 @@
 | **Windows** | x64 | Windows 10 (bản 1809 trở lên) hoặc Windows 11 |
 | **macOS** | Apple Silicon (`arm64`) | macOS 12 Monterey trở lên |
 | **macOS** | Intel (`x64`) | macOS 11 Big Sur trở lên |
+| **Linux** | x64 | Ubuntu 22.04 / Debian 12 trở lên (AppImage hoặc .deb) |
 
 > **Lưu ý về AI Upscale**: Tính năng nâng cấp ảnh AI cần máy có card đồ hoạ hỗ trợ Vulkan (bao gồm card Intel Iris, chip Apple Silicon Metal, NVIDIA GeForce, AMD Radeon).
+
+### 🐧 Linux
+
+- **Build**: `npm install && npm run electron:build:linux` → tạo `release/manga-crawler-<version>-x86_64.AppImage` và `release/manga-crawler-<version>-amd64.deb`.
+- **AppImage** cần FUSE 2: `sudo apt install libfuse2` (Ubuntu 24.04: `libfuse2t64`), hoặc chạy với `APPIMAGE_EXTRACT_AND_RUN=1`.
+- **Ubuntu 24.04+ (AppImage)**: nếu app abort với lỗi `SUID sandbox helper ... not configured correctly`, cài profile AppArmor đi kèm (giữ nguyên sandbox Chromium):
+  `sudo cp build/linux/apparmor-manga-crawler /etc/apparmor.d/manga-crawler && sudo apparmor_parser -r /etc/apparmor.d/manga-crawler`
+- **.deb**: `sudo apt install ./release/manga-crawler-<version>-amd64.deb` (cài vào `/opt/MangaCrawler`).
+- **Dữ liệu**: cài đặt ở `~/.config/Manga Crawler`, gói extras (Upscale/ONNX) ở `~/.local/share/manga-crawler/extras`.
+- **AI Upscale**: cần `libvulkan1` + driver GPU (Mesa/NVIDIA). Binary NCNN-Vulkan bản `ubuntu` có thể tải bằng `npm run download:upscale` (→ `resources/upscale/linux-x64`). Gói extras cho Linux chưa được phát hành sẵn; có thể tự tạo bằng `npm run package:extras:current` rồi nạp qua "Chọn file .zip từ máy".
+- **Xuất MOBI**: khuyến nghị cài Calibre (`sudo apt install calibre`); app tự nhận diện `ebook-convert` trong PATH hoặc `/opt/calibre`. KindleGen Linux là bản 32-bit, cần thư viện i386.
+- **Đọc MOBI/AZW offline**: cần `python3`.
 
 ---
 

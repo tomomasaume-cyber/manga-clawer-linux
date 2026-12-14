@@ -148,6 +148,60 @@ async function extractExecutableFromZip(zipFilePath, targetDestPath) {
 }
 
 /**
+ * Giải nén file thực thi từ archive .tar.gz (dùng `tar` có sẵn trên Linux/macOS).
+ */
+function extractExecutableFromTarGz(tarFilePath, targetDestPath) {
+  const { execFileSync } = require('child_process');
+  const tempExtractDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kg-untar-'));
+  try {
+    execFileSync('tar', ['-xzf', tarFilePath, '-C', tempExtractDir], { stdio: 'ignore' });
+
+    let foundPath = null;
+    const walk = (dir) => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (foundPath) return;
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          walk(full);
+        } else if (entry.isFile()) {
+          const name = entry.name.toLowerCase();
+          if (name === 'kindlegen' || name === 'ebook-convert') {
+            foundPath = full;
+          }
+        }
+      }
+    };
+    walk(tempExtractDir);
+
+    if (!foundPath) {
+      return { ok: false, error: 'Không tìm thấy file thực thi hợp lệ bên trong tệp nén tar.gz.' };
+    }
+
+    fs.mkdirSync(path.dirname(targetDestPath), { recursive: true });
+    fs.copyFileSync(foundPath, targetDestPath);
+    try { fs.chmodSync(targetDestPath, 0o755); } catch {}
+    return { ok: true, path: targetDestPath };
+  } catch (err) {
+    return { ok: false, error: `Giải nén tar.gz thất bại: ${err.message}` };
+  } finally {
+    try { fs.rmSync(tempExtractDir, { recursive: true, force: true }); } catch {}
+  }
+}
+
+/**
+ * Thử chạy binary để xác nhận hệ thống có thể thực thi (vd. thiếu loader i386 → ENOENT).
+ */
+function canRunBinary(filePath) {
+  const { spawnSync } = require('child_process');
+  try {
+    const res = spawnSync(filePath, [], { stdio: 'ignore', timeout: 10000 });
+    return !res.error;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Tự động sửa lỗi nếu kindlegen trong tools thực chất là file ZIP bị đổi tên.
  */
 async function repairKindleCompilerIfZip(toolsDir = getToolsDirectory()) {
@@ -241,6 +295,25 @@ function detectKindleCompiler(opts = {}) {
       'C:\\Program Files (x86)\\Calibre2\\ebook-convert.exe',
     ];
     for (const p of winCalibrePaths) {
+      if (isExecutable(p)) {
+        return {
+          available: true,
+          type: 'calibre',
+          path: p,
+          source: 'calibre_app',
+        };
+      }
+    }
+  }
+
+  // 3b. Kiểm tra Calibre mặc định trên Linux (bản cài từ calibre-ebook.com nằm ở /opt/calibre)
+  if (!opts.skipSystemPath && process.platform === 'linux') {
+    const linuxCalibrePaths = [
+      '/opt/calibre/ebook-convert',
+      '/usr/bin/ebook-convert',
+      '/usr/local/bin/ebook-convert',
+    ];
+    for (const p of linuxCalibrePaths) {
       if (isExecutable(p)) {
         return {
           available: true,
@@ -393,6 +466,20 @@ async function downloadKindleCompiler(onProgress = () => {}, opts = {}) {
     };
   }
 
+  if (process.platform === 'linux') {
+    // Ưu tiên Calibre (64-bit) nếu đã cài, vì KindleGen Linux chỉ có bản i386 (cần thư viện 32-bit).
+    const detected = detectKindleCompiler({ skipSystemPath: false });
+    if (detected.available && detected.type === 'calibre') {
+      onProgress({ percent: 100, message: 'Đã tìm thấy Calibre ebook-convert trên máy!' });
+      return {
+        ok: true,
+        path: detected.path,
+        toolsDir,
+        type: 'calibre',
+      };
+    }
+  }
+
   let url;
   let targetBinaryName;
   if (isWin) {
@@ -404,7 +491,8 @@ async function downloadKindleCompiler(onProgress = () => {}, opts = {}) {
   }
 
   onProgress({ percent: 10, message: 'Đang kết nối tải KindleGen...' });
-  const tempZip = path.join(os.tmpdir(), `kindlegen_${Date.now()}.zip`);
+  const isTarGz = /\.tar\.gz$/i.test(url);
+  const tempZip = path.join(os.tmpdir(), `kindlegen_${Date.now()}${isTarGz ? '.tar.gz' : '.zip'}`);
   const destPath = path.join(toolsDir, targetBinaryName);
 
   try {
@@ -437,9 +525,20 @@ async function downloadKindleCompiler(onProgress = () => {}, opts = {}) {
     });
 
     onProgress({ percent: 90, message: 'Đang giải nén công cụ KindleGen...' });
-    const extractRes = await extractExecutableFromZip(tempZip, destPath);
+    const extractRes = isTarGz
+      ? extractExecutableFromTarGz(tempZip, destPath)
+      : await extractExecutableFromZip(tempZip, destPath);
     if (!extractRes.ok) {
       throw new Error(extractRes.error || 'Giải nén thất bại');
+    }
+
+    if (process.platform === 'linux' && !canRunBinary(destPath)) {
+      return {
+        ok: false,
+        error:
+          'Đã tải KindleGen nhưng không chạy được (KindleGen Linux là bản 32-bit, cần thư viện i386). ' +
+          'Khuyến nghị cài Calibre: `sudo apt install calibre` hoặc tại https://calibre-ebook.com/download_linux',
+      };
     }
 
     onProgress({ percent: 100, message: 'Cài đặt KindleGen hoàn tất!' });
@@ -465,6 +564,7 @@ module.exports = {
   isExecutable,
   isZipFile,
   extractExecutableFromZip,
+  extractExecutableFromTarGz,
   repairKindleCompilerIfZip,
   detectKindleCompiler,
   getKindleCompilerStatus,

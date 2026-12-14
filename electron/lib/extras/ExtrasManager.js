@@ -22,8 +22,11 @@ class ExtrasManager {
       const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
       return path.join(localAppData, 'MangaCrawlerShared', 'extras');
     }
-    // macOS & Linux
-    return path.join(os.homedir(), 'Library', 'Application Support', 'manga-crawler', 'extras');
+    if (process.platform === 'darwin') {
+      return path.join(os.homedir(), 'Library', 'Application Support', 'manga-crawler', 'extras');
+    }
+    // Linux: $XDG_DATA_HOME/manga-crawler/extras (mặc định ~/.local/share/manga-crawler/extras)
+    return path.join(require('../shared/platformPaths').getSharedDataDir(), 'extras');
   }
 
   /**
@@ -117,7 +120,7 @@ class ExtrasManager {
       const linksPath = path.join(__dirname, '../../config/extrasLinks.json');
       if (fs.existsSync(linksPath)) {
         const links = JSON.parse(fs.readFileSync(linksPath, 'utf8'));
-        const keyShort = `${process.platform === 'win32' ? 'win' : 'mac'}-${process.arch}`;
+        const keyShort = require('../shared/platformPaths').getPlatformKey();
         const keyFull = `${process.platform}-${process.arch}`;
         return links[keyShort] || links[keyFull] || null;
       }

@@ -50,7 +50,7 @@ async function createExtrasZip({ platform, arch, rootDir, outputZipPath }) {
     archive.pipe(output);
 
     // 1. Thêm upscale binaries
-    const upscalePlatformDir = platform === 'win32' ? 'win-x64' : (arch === 'arm64' ? 'mac-arm64' : 'mac-x64');
+    const upscalePlatformDir = getPlatformKey(platform, arch);
     const upscaleSrc = path.join(rootDir, 'resources', 'upscale', upscalePlatformDir);
     if (fs.existsSync(upscaleSrc)) {
       archive.directory(upscaleSrc, 'upscale');
@@ -79,7 +79,7 @@ async function createExtrasZip({ platform, arch, rootDir, outputZipPath }) {
               return false;
             }
           } else {
-            if (!normName.includes(`bin/napi-v6/${platform}`)) {
+            if (!normName.includes(`bin/napi-v6/${platform}/${arch}`)) {
               return false;
             }
           }
@@ -127,6 +127,7 @@ if (require.main === module) {
           { platform: 'win32', arch: 'x64' },
           { platform: 'darwin', arch: 'arm64' },
           { platform: 'darwin', arch: 'x64' },
+          { platform: 'linux', arch: 'x64' },
         ];
 
     for (const cfg of configs) {

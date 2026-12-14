@@ -103,7 +103,7 @@ async function fetchHtml(url, options = {}) {
     'Accept-Language': 'vi,en-US;q=0.9,en;q=0.8',
   };
   if (options.preferChromiumNet) {
-    const platformStr = process.platform === 'win32' ? '"Windows"' : '"macOS"';
+    const platformStr = require('../../shared/platformPaths').getSecChUaPlatform();
     headers['upgrade-insecure-requests'] = '1';
     headers['sec-ch-ua'] = '"Chromium";v="133", "Not?A_Brand";v="24", "Google Chrome";v="133"';
     headers['sec-ch-ua-mobile'] = '?0';

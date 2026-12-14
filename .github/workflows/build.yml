@@ -61,6 +61,12 @@ jobs:
             name: macos
             build_cmd: npm run electron:build:mac
             artifact_pattern: release/*.dmg
+          - os: ubuntu-22.04
+            name: linux
+            build_cmd: npm run electron:build:linux
+            artifact_pattern: |
+              release/*.AppImage
+              release/*.deb
 
     steps:
       - name: Checkout repository

@@ -16,8 +16,10 @@
     "electron:build:mac:arm64": "vite build && COPYFILE_DISABLE=1 electron-builder --mac --arm64 --publish never",
     "electron:build:mac:x64": "node scripts/ensureMacNativeModules.js && vite build && COPYFILE_DISABLE=1 electron-builder --mac --x64 --publish never",
     "electron:build:win": "node scripts/ensureWindowsNativeModules.js && vite build && electron-builder --win --publish never",
+    "electron:build:linux": "node scripts/ensureLinuxNativeModules.js && vite build && electron-builder --linux --publish never -c.productName=MangaCrawler",
     "ensure:mac-native": "node scripts/ensureMacNativeModules.js",
     "ensure:win-native": "node scripts/ensureWindowsNativeModules.js",
+    "ensure:linux-native": "node scripts/ensureLinuxNativeModules.js",
     "icons:download": "node scripts/downloadSiteIcons.js",
     "test:e2e": "concurrently --kill-others --success first \"vite\" \"wait-on http://localhost:5173 && npx playwright test e2e/tests/ --config e2e/playwright.config.js\"",
     "test:e2e:screenshots": "concurrently --kill-others --success first \"vite\" \"wait-on http://localhost:5173 && SCREENSHOTS=true npx playwright test e2e/tests/ --config e2e/playwright.config.js\"",
@@ -42,6 +44,7 @@
   "keywords": [],
   "author": "",
   "license": "MIT",
+  "homepage": "https://github.com/suutamebooktruyentranh2025-hub/manga-clawer-pc",
   "build": {
     "appId": "org.manga-crawler.app",
     "productName": "Manga Crawler",
@@ -106,6 +109,55 @@
         }
       ]
     },
+    "linux": {
+      "files": [
+        "dist/**/*",
+        "electron/**/*",
+        "node_modules/**/*",
+        "!node_modules/onnxruntime-node/**/*",
+        "!node_modules/@img/sharp-darwin-*/**/*",
+        "!node_modules/@img/sharp-libvips-darwin-*/**/*",
+        "!node_modules/@img/sharp-win32-*/**/*",
+        "!node_modules/@img/sharp-libvips-win32-*/**/*",
+        "!node_modules/@napi-rs/canvas-darwin-*/**/*",
+        "!node_modules/@napi-rs/canvas-win32-*/**/*",
+        "!node_modules/@napi-rs/canvas/node_modules/@napi-rs/canvas-darwin-*/**/*",
+        "!node_modules/@napi-rs/canvas/node_modules/@napi-rs/canvas-win32-*/**/*",
+        "!node_modules/kindleunpack/dist/*.exe",
+        "package.json"
+      ],
+      "icon": "public/data/icon.png",
+      "category": "Utility",
+      "executableName": "manga-crawler",
+      "synopsis": "Manga downloader, reader and ebook converter",
+      "maintainer": "Manga Crawler <noreply@manga-crawler.local>",
+      "artifactName": "manga-crawler-${version}-${arch}.${ext}",
+      "desktop": {
+        "Name": "Manga Crawler",
+        "StartupWMClass": "manga-crawler"
+      },
+      "target": [
+        {
+          "target": "AppImage",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "deb",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "deb": {
+      "recommends": [
+        "libvulkan1",
+        "python3",
+        "calibre"
+      ]
+    },
     "asarUnpack": [
       "node_modules/sharp/**/*",
       "node_modules/@img/**/*",
@@ -132,13 +184,7 @@
     "asar": true
   },
   "dependencies": {
-    "@img/sharp-darwin-x64": "^0.34.5",
-    "@img/sharp-libvips-darwin-x64": "^1.2.4",
-    "@img/sharp-libvips-win32-x64": "^1.2.4",
-    "@img/sharp-win32-x64": "^0.34.5",
     "@napi-rs/canvas": "~0.1.97",
-    "@napi-rs/canvas-darwin-x64": "^1.0.0",
-    "@napi-rs/canvas-win32-x64-msvc": "^1.0.0",
     "@noble/ciphers": "^2.4.0",
     "archiver": "^7.0.1",
     "axios": "^1.13.5",
@@ -185,5 +231,13 @@
     "tailwindcss": "^4.2.2",
     "vite": "^8.0.1",
     "wait-on": "^9.0.4"
+  },
+  "optionalDependencies": {
+    "@img/sharp-darwin-x64": "^0.34.5",
+    "@img/sharp-libvips-darwin-x64": "^1.2.4",
+    "@img/sharp-libvips-win32-x64": "^1.2.4",
+    "@img/sharp-win32-x64": "^0.34.5",
+    "@napi-rs/canvas-darwin-x64": "^1.0.0",
+    "@napi-rs/canvas-win32-x64-msvc": "^1.0.0"
   }
 }

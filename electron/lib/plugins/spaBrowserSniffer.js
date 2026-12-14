@@ -5,10 +5,7 @@
 
 const { validatePublicHttpUrl } = require('./pluginTemplates');
 
-const DEFAULT_USER_AGENT =
-  process.platform === 'darwin'
-    ? 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
-    : 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const DEFAULT_USER_AGENT = require('../shared/platformPaths').getDefaultChromeUserAgent();
 
 const ANALYTICS_DOMAIN_RE =
   /(?:google-analytics|googletagmanager|doubleclick|googlesyndication|facebook\.net|connect\.facebook|clarity\.ms|hotjar|sentry\.io|cloudflareinsights|histats)/i;

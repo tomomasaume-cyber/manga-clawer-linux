@@ -26,7 +26,7 @@ async function main() {
   let platforms;
 
   if (args.includes('--all')) {
-    platforms = ['win-x64', 'mac-x64', 'mac-arm64'];
+    platforms = ['win-x64', 'mac-x64', 'mac-arm64', 'linux-x64'];
   } else if (args.includes('--platform')) {
     const idx = args.indexOf('--platform');
     platforms = [args[idx + 1]];
