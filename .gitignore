@@ -57,4 +57,5 @@ AGENTS.md
 resources/upscale/win-x64/
 resources/upscale/mac-x64/
 resources/upscale/mac-arm64/
+resources/upscale/linux-x64/
 resources/upscale/.tmp/

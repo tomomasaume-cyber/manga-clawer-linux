@@ -61,6 +61,7 @@ export default function AppUpdateModal() {
   const remoteVersion = updateCheckResult?.remoteVersion || '';
   const releaseDate = updateCheckResult?.releaseDate;
   const isWindows = updateCheckResult?.platform === 'win32';
+  const isLinux = updateCheckResult?.platform === 'linux';
   const isBusy = appUpdateState === 'downloading' || appUpdateState === 'installing';
 
   const handleSkipCurrent = () => {
@@ -178,7 +179,7 @@ export default function AppUpdateModal() {
               {t('updateModal.downloadCompleted')}
             </div>
             <p className="text-xs text-on-surface-variant leading-relaxed">
-              {isWindows ? t('update.windowsNote') : t('update.macNote')}
+              {isWindows ? t('update.windowsNote') : isLinux ? t('update.linuxNote') : t('update.macNote')}
             </p>
           </div>
         )}
