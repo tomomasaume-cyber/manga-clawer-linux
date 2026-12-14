@@ -12,16 +12,13 @@
  * Mỗi chương được lưu thành 1 file .txt (UTF-8) trong thư mục chương, giữ cấu trúc
  * <Truyện>/<Chương>/ như truyện tranh để hàng đợi / resume / thư viện vẫn hoạt động.
  */
-const fs = require('fs');
-const path = require('path');
-const cheerio = require('cheerio');
 const cookieManager = require('../../cookies/cookieManager');
-const { loadOrCreate } = require('../../storage/downloadDb');
-const { formatChapterTitle } = require('../../../shared/mangaUtils');
-const { resolveMangaDir, resolveChapterDir } = require('../../../download/connector/connectorPathUtils');
-const { downloadCoverIfNeeded } = require('../../../download/connector/connectorDownloadUtils');
 const { getDefaultChromeUserAgent } = require('../../../shared/platformPaths');
-const { schedulePackNovel } = require('../../../export/novel/novelPackager');
+const {
+  safeFileBase,
+  contentToPlainText,
+  downloadNovelChapter,
+} = require('../../../download/connector/novelChapterDownload');
 
 const SITE_ID = 'tutien';
 const LABEL = 'Tu Tiên (truyện chữ)';
@@ -121,53 +118,8 @@ async function apiGet(apiPath, options = {}) {
   return { ok: true, status: res.status, data };
 }
 
-/** Tên file an toàn trên Windows/macOS/Linux. */
-function safeFileBase(raw, fallback = 'chapter') {
-  const cleaned = String(raw || '')
-    .replace(/[\u0000-\u001f<>:"/\\|?*]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .replace(/[. ]+$/, '')
-    .slice(0, 120)
-    .trim();
-  return cleaned || fallback;
-}
-
-function writeTextAtomic(filePath, text) {
-  const tmp = `${filePath}.part-${process.pid}-${Date.now()}`;
-  fs.writeFileSync(tmp, text, 'utf8');
-  fs.renameSync(tmp, filePath);
-}
-
 function chapterUrlFor(slug, number) {
   return new URL(`/truyen/${slug}/chapter-${number}`, DOMAIN).href;
-}
-
-/**
- * Chuyển nội dung chương (HTML hoặc văn bản thô) thành văn bản thuần, giữ đoạn.
- */
-function contentToPlainText(content) {
-  const raw = String(content || '');
-  if (!raw.trim()) return '';
-  let text = raw;
-  if (/<\s*(p|br|div|span|em|strong|i|b)\b/i.test(raw)) {
-    const $ = cheerio.load(`<div id="__root">${raw}</div>`);
-    $('script, style').remove();
-    $('br').replaceWith('\n');
-    $('p, div, h1, h2, h3, h4, li').each((_, el) => {
-      $(el).prepend('\n').append('\n');
-    });
-    text = $('#__root').text();
-  }
-  return text
-    .replace(/\r\n?/g, '\n')
-    .replace(/ /g, ' ')
-    .split('\n')
-    .map((line) => line.replace(/[ \t]+/g, ' ').trim())
-    .filter((line, idx, arr) => line || (idx > 0 && arr[idx - 1]))
-    .join('\n')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
 }
 
 async function load(url) {
@@ -259,117 +211,27 @@ async function fetchChapterText(chapterUrl, options = {}) {
   return { ok: true, title: String(data.title || '').trim(), text };
 }
 
-/** Hẹn đóng gói <Truyện>/<Tên>.epub sau khi tải (gộp nhiều chương liên tiếp thành 1 lần). */
-function queueEpubPack(mangaDir, mangaTitle, mangaUrl, onLog) {
-  const info = parseTutienUrl(mangaUrl);
-  schedulePackNovel({
-    mangaDir,
-    title: mangaTitle,
-    sourceUrl: mangaUrl || '',
-    onLog,
-    resolveMeta: async () => {
-      if (!info) return {};
-      const res = await apiGet(`/story/${info.slug}/`, { auth: { cookie: '', token: '', csrf: '' } });
-      if (!res.ok || !res.data) return {};
-      return {
-        author: res.data.author?.name || '',
-        description: contentToPlainText(res.data.description || ''),
-      };
-    },
-  });
+function resolveEpubMeta(mangaUrl) {
+  return async () => {
+    const info = parseTutienUrl(mangaUrl);
+    if (!info) return {};
+    const res = await apiGet(`/story/${info.slug}/`, { auth: { cookie: '', token: '', csrf: '' } });
+    if (!res.ok || !res.data) return {};
+    return {
+      author: res.data.author?.name || '',
+      description: contentToPlainText(res.data.description || ''),
+    };
+  };
 }
 
-async function downloadChapter(payload, connectorLabel) {
-  const {
-    mangaTitle,
-    mangaUrl,
-    chapterUrl,
-    chapterTitle,
-    baseSaveDir,
-    coverUrl,
-    chapterFolderFormat,
-    volume,
-    onLog,
-    onProgress,
-    shouldAbort,
-  } = payload || {};
-  const connector = connectorLabel || LABEL;
-  const log = (msg, level = 'info') => {
-    if (typeof onLog === 'function') onLog(msg, level);
-  };
-  const report = (p) => {
-    if (typeof onProgress === 'function') onProgress(p);
-  };
-
-  const mangaDir = resolveMangaDir(baseSaveDir, mangaTitle);
-  const chapterDir = resolveChapterDir(baseSaveDir, mangaTitle, chapterTitle, chapterFolderFormat, volume);
-  const dbChapterTitle = formatChapterTitle(chapterTitle);
-  const fileName = `${safeFileBase(chapterTitle)}.txt`;
-  const filePath = path.join(chapterDir, fileName);
-
-  try {
-    fs.mkdirSync(chapterDir, { recursive: true });
-  } catch (err) {
-    return {
-      ok: false,
-      fatal: true,
-      errorType: 'INVALID_SAVE_PATH',
-      error: `Không tạo được thư mục lưu chương — ${err?.message || err}`,
-    };
-  }
-
-  await downloadCoverIfNeeded(coverUrl, mangaDir, DOMAIN, userAgent(), log);
-
-  if (typeof shouldAbort === 'function' && shouldAbort()) return { ok: false, aborted: true };
-
-  const db = loadOrCreate(mangaDir, mangaTitle, mangaUrl, connector);
-  if (!db.record.mangaTitle) {
-    db.record.mangaTitle = mangaTitle;
-    db.record.mangaUrl = mangaUrl;
-    db.record.connector = connector;
-    db.save();
-  }
-  const existing = db.record.chapters?.[dbChapterTitle];
-  if (existing && existing.status === 'completed' && fs.existsSync(filePath) && fs.statSync(filePath).size > 0) {
-    log('Chương đã tải, bỏ qua.', 'info');
-    queueEpubPack(mangaDir, mangaTitle, mangaUrl, onLog);
-    return { ok: true, skipped: true };
-  }
-
-  if (typeof payload?.onChapterTotal === 'function') payload.onChapterTotal(1);
-  report({ mangaTitle, chapterTitle, chapterUrl, current: 0, total: 1 });
-
-  const fetched = await fetchChapterText(chapterUrl);
-  if (!fetched.ok) {
-    log(fetched.error, 'error');
-    try {
-      if (fs.readdirSync(chapterDir).length === 0) fs.rmdirSync(chapterDir);
-    } catch {
-      /* ignore */
-    }
-    return { ok: false, error: fetched.error, ...(fetched.needsLogin ? { fatal: true, errorType: 'AUTH_REQUIRED' } : {}) };
-  }
-
-  const heading = fetched.title || chapterTitle;
-  // Nội dung API thường đã mở đầu bằng tiêu đề chương → không lặp lại.
-  const normalize = (s) => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
-  const firstLine = fetched.text.split('\n', 1)[0];
-  const body = normalize(firstLine) === normalize(heading) ? `${fetched.text}\n` : `${heading}\n\n${fetched.text}\n`;
-  try {
-    writeTextAtomic(filePath, body);
-  } catch (err) {
-    return { ok: false, error: `Không ghi được file: ${err?.message || err}` };
-  }
-
-  db.initChapter(dbChapterTitle, chapterUrl, 1, [
-    { index: 1, fileName, sourceUrl: chapterUrl, status: 'completed' },
-  ], { force: true });
-  db.markChapterCompleted(dbChapterTitle);
-
-  log(`Đã lưu ${fileName} (${fetched.text.length.toLocaleString('vi-VN')} ký tự)`, 'success');
-  report({ mangaTitle, chapterTitle, chapterUrl, current: 1, total: 1 });
-  queueEpubPack(mangaDir, mangaTitle, mangaUrl, onLog);
-  return { ok: true, successCount: 1, totalPages: 1 };
+function downloadChapter(payload, connectorLabel) {
+  return downloadNovelChapter(payload, {
+    label: connectorLabel || LABEL,
+    referer: DOMAIN,
+    userAgent: userAgent(),
+    fetchChapterText,
+    resolveMeta: resolveEpubMeta(payload?.mangaUrl),
+  });
 }
 
 const LISTING_PAGE_SIZE = 24;

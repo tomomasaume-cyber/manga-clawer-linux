@@ -59,6 +59,7 @@ const batcave = require('./batcave');
 const fanfox = require('./fanfox');
 const truyenGg = require('./truyenGg');
 const tutien = require('./tutien');
+const metruyenchu = require('./metruyenchu');
 const baotangtruyen = require('./baotangtruyen');
 const nhattruyen = require('./nhattruyen');
 const asurascans = require('./asurascans');
@@ -141,6 +142,7 @@ const REGISTRY = {
   [fanfox.id]: fanfox,
   [truyenGg.id]: truyenGg,
   [tutien.id]: tutien,
+  [metruyenchu.id]: metruyenchu,
   [baotangtruyen.id]: baotangtruyen,
   [nhattruyen.id]: nhattruyen,
   [asurascans.id]: asurascans,

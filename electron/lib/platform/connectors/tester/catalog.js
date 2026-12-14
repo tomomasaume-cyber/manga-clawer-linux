@@ -60,6 +60,7 @@ const TEST_URLS = {
   zettruyen: '/truyen-tranh/the-fable-bi-mat-thu-ba',
   comicvn: '/than-binh-sang-th-686a3f7b9d18db3d374fb7b3.html',
   tutien: '/truyen/lua-chon-ban-thuong-ta-muon-het',
+  metruyenchu: '/truyen/vu-dong-can-khon',
   truyengg: '/truyen-tranh/maou-no-ore-ga-dorei-elf-wo-yome-ni-shitanda-ga-dou-medereba-ii-4617',
   baotangtruyen: '/nguyen-tac-cua-serim',
   nhattruyen: '/truyen-tranh/pham-nhan-be-con-cua-dinh-thu-mua-dong',
