@@ -9,6 +9,7 @@
 
 const {
   extractMangaHid,
+  extractChapterId,
   extractNumericChapterId,
   inferImageExt,
 } = require('../../../platform/connectors/api-clients/mangaFireClient');
@@ -83,10 +84,16 @@ describe('MangaFire Basic Tests', () => {
     });
   });
 
-  describe('Numeric Chapter ID Extraction', () => {
-    test('should extract numeric ID from new chapter URL', () => {
+  describe('Chapter ID Extraction', () => {
+    test('should extract numeric ID from chapter URL', () => {
       expect(extractNumericChapterId('https://mangafire.to/title/20wk0-full-time-awakening/chapter/7516452'))
         .toBe('7516452');
+    });
+
+    test('should extract alphanumeric ID from v2 chapter URL', () => {
+      const url = 'https://mangafire.to/title/j2non-the-regressed-genius-players-mythical-rank-weapon-creation/chapter/epe119w';
+      expect(extractChapterId(url)).toBe('epe119w');
+      expect(extractNumericChapterId(url)).toBe('epe119w');
     });
 
     test('should return null for manga URL (no chapter)', () => {

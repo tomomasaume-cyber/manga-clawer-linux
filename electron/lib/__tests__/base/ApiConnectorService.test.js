@@ -1,5 +1,5 @@
 const { describe, it, expect, beforeEach } = require('@jest/globals');
-const { ApiConnectorService } = require('./ApiConnectorService');
+const { ApiConnectorService } = require('../../platform/connectors/base/ApiConnectorService');
 
 describe('ApiConnectorService', () => {
   let mockApiClient;

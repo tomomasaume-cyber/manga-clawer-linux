@@ -1,6 +1,36 @@
+'use strict';
+
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+
+const DARWIN_SYSTEM_SYMLINK_PARENTS = new Set(['/var', '/tmp', '/etc']);
+
+function isSymlinkSync(targetPath) {
+  try {
+    return fs.lstatSync(targetPath).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+function hasUnsafeParentDir(targetPath) {
+  let cur = path.dirname(path.resolve(targetPath));
+  while (true) {
+    const parent = path.dirname(cur);
+    if (parent === cur) return false;
+    if (!(process.platform === 'darwin' && DARWIN_SYSTEM_SYMLINK_PARENTS.has(cur))) {
+      try {
+        const st = fs.lstatSync(cur);
+        if (st.isSymbolicLink() || !st.isDirectory()) return true;
+      } catch (err) {
+        if (!err || err.code !== 'ENOENT') return true;
+      }
+    }
+    cur = parent;
+  }
+}
 const { finished } = require('stream/promises');
 const archiver = require('archiver');
 const { resolveChapterDir, resolveMangaDir } = require('../download/connector/connectorPathUtils');
@@ -18,16 +48,26 @@ const { processImageForDoublePageRotation, processRotateDoublePage } = require('
 const { generateComicInfoXml } = require('./comicInfo');
 
 const MAX_CBZ_BASENAME = 180;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const MAX_RECURSE_DEPTH = 8;
 
 /**
  * @param {string[]} parts
  * @returns {string}
  */
 function zipEntryName(...parts) {
-  return parts
-    .filter((p) => p != null && String(p).trim() !== '')
-    .map((p) => String(p).replace(/\\/g, '/'))
-    .join('/');
+  const cleanSegments = [];
+  for (const p of parts) {
+    if (p == null) continue;
+    const raw = String(p).replace(/[\x00-\x1f\x7f]/g, '').trim();
+    if (!raw) continue;
+    for (const seg of raw.replace(/\\/g, '/').split('/')) {
+      const s = seg.trim();
+      if (!s || s === '.' || s === '..') continue;
+      cleanSegments.push(s);
+    }
+  }
+  return cleanSegments.join('/');
 }
 
 /**
@@ -50,8 +90,11 @@ function safePartCbzBaseName(mangaTitle, partIndex1Based, totalParts) {
  * @param {string} chapterDirResolved
  */
 function assertChapterDirUnderManga(mangaDirResolved, chapterDirResolved) {
-  const rel = path.relative(mangaDirResolved, chapterDirResolved);
-  if (rel.startsWith('..') || path.isAbsolute(rel)) {
+  const isWin = process.platform === 'win32';
+  const a = isWin ? mangaDirResolved.toLowerCase() : mangaDirResolved;
+  const b = isWin ? chapterDirResolved.toLowerCase() : chapterDirResolved;
+  const rel = path.relative(a, b);
+  if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
     throw new Error('Đường dẫn chương không hợp lệ.');
   }
 }
@@ -64,10 +107,16 @@ function assertChapterDirUnderManga(mangaDirResolved, chapterDirResolved) {
  */
 function createTempProcessingDir() {
   const tempRoot = path.join(os.tmpdir(), 'manga-cbz-rotate');
+  if (isSymlinkSync(tempRoot) || hasUnsafeParentDir(tempRoot)) {
+    throw new Error('Không cho phép sử dụng thư mục tạm symlink.');
+  }
   if (!fs.existsSync(tempRoot)) {
     fs.mkdirSync(tempRoot, { recursive: true });
   }
-  const uniqueDir = path.join(tempRoot, `process-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`);
+  if (isSymlinkSync(tempRoot) || hasUnsafeParentDir(tempRoot)) {
+    throw new Error('Không cho phép sử dụng thư mục tạm symlink.');
+  }
+  const uniqueDir = path.join(tempRoot, `process-${Date.now()}-${crypto.randomBytes(6).toString('hex')}`);
   fs.mkdirSync(uniqueDir, { recursive: true });
   return uniqueDir;
 }
@@ -91,15 +140,50 @@ function cleanupTempDir(dir) {
  * @param {(archive: any) => void} feedArchive
  */
 async function runArchiveToFile(outPath, feedArchive) {
-  const output = fs.createWriteStream(outPath);
+  if (typeof outPath !== 'string' || !outPath.trim() || CONTROL_CHAR_RE.test(outPath)) {
+    throw new Error('Đường dẫn file .cbz không hợp lệ.');
+  }
+  const cleanOutPath = path.resolve(outPath.trim());
+  const outParentDir = path.dirname(cleanOutPath);
+  if (isSymlinkSync(outParentDir) || hasUnsafeParentDir(cleanOutPath)) {
+    throw new Error('Không cho phép ghi vào thư mục symlink.');
+  }
+  try {
+    const existing = fs.lstatSync(cleanOutPath);
+    if (existing.isSymbolicLink()) {
+      throw new Error('Không cho phép ghi đè symlink.');
+    }
+  } catch (err) {
+    if (err && err.code !== 'ENOENT') throw err;
+  }
+  fs.mkdirSync(outParentDir, { recursive: true });
+  if (isSymlinkSync(outParentDir) || hasUnsafeParentDir(cleanOutPath)) {
+    throw new Error('Không cho phép ghi vào thư mục symlink.');
+  }
+  const tmpOutPath = `${cleanOutPath}.part-${process.pid}-${Date.now()}-${crypto.randomBytes(6).toString('hex')}`;
+  const output = fs.createWriteStream(tmpOutPath, { flags: 'wx', mode: 0o600 });
   const archive = archiver('zip');
   archive.on('error', (err) => {
     output.destroy(err);
   });
-  archive.pipe(output);
-  feedArchive(archive);
-  await archive.finalize();
-  await finished(output);
+  try {
+    archive.pipe(output);
+    feedArchive(archive);
+    await archive.finalize();
+    await finished(output);
+    if (isSymlinkSync(outParentDir) || isSymlinkSync(cleanOutPath) || hasUnsafeParentDir(cleanOutPath)) {
+      throw new Error('Không cho phép ghi đè symlink.');
+    }
+    fs.renameSync(tmpOutPath, cleanOutPath);
+  } catch (err) {
+    output.destroy();
+    try {
+      fs.unlinkSync(tmpOutPath);
+    } catch {
+      /* ignore temp cleanup errors */
+    }
+    throw err;
+  }
 }
 
 /**
@@ -119,15 +203,25 @@ function collectChapterImages(chapterDir, flatten, listOptions = {}) {
     }
   }
 
-  function recurse(dir, base) {
+  function recurse(dir, base, depth = 0) {
     const results = [];
+    if (depth > MAX_RECURSE_DEPTH) return results;
     let entries;
     try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (_) { return results; }
     for (const e of entries) {
+      if (e.isSymbolicLink()) continue;
+      const fullEntry = path.join(dir, e.name);
+      let st;
+      try {
+        st = fs.lstatSync(fullEntry);
+      } catch (_) {
+        continue;
+      }
+      if (st.isSymbolicLink()) continue;
       const rel = base ? `${base}/${e.name}` : e.name;
-      if (e.isDirectory()) {
-        results.push(...recurse(path.join(dir, e.name), rel));
-      } else if (IMAGE_EXT.has(path.extname(e.name).toLowerCase())) {
+      if (st.isDirectory()) {
+        results.push(...recurse(fullEntry, rel, depth + 1));
+      } else if (st.isFile() && IMAGE_EXT.has(path.extname(e.name).toLowerCase())) {
         results.push(rel);
       }
     }
@@ -233,6 +327,11 @@ function segmentProcessedItemsByMaxBytesWithoutSplittingChapters(processedItems,
  * @returns {{ mangaResolved: string, mangaTitle: string, allItems: Array<object> }}
  */
 function collectChapterExportItems(opts) {
+  for (const field of [opts.baseSaveDir, opts.absoluteMangaDir]) {
+    if (typeof field === 'string' && CONTROL_CHAR_RE.test(field)) {
+      throw new Error('Đường dẫn nguồn truyện không hợp lệ.');
+    }
+  }
   const base = String(opts.baseSaveDir || '').trim();
   const mt = String(opts.mangaTitle || '').trim();
   const sortedChapters = sortChaptersForExport(opts.chapters);
@@ -250,6 +349,9 @@ function collectChapterExportItems(opts) {
     const ch = sortedChapters[ci];
     const ct = String(ch.title || '').trim();
     if (!ct) continue;
+    if (typeof ch.folderBasename === 'string' && CONTROL_CHAR_RE.test(ch.folderBasename)) {
+      throw new Error('Tên thư mục chương không hợp lệ.');
+    }
     const fb = String(ch.folderBasename || '').trim();
     const chapterDir = fb
       ? path.join(mangaResolved, fb)
@@ -315,7 +417,10 @@ function estimateSizeSplitCbzExport(opts) {
     const item = allItems[gi];
     let st;
     try {
-      st = fs.statSync(item.full);
+      st = fs.lstatSync(item.full);
+      if (st.isSymbolicLink() || !st.isFile()) {
+        throw new Error('Ảnh nguồn là symlink hoặc không phải tệp hợp lệ.');
+      }
     } catch (e) {
       throw new Error(`Không đọc được file: ${item.baseName} (${String(e?.message || e)})`);
     }
@@ -406,30 +511,28 @@ async function exportSizeSplitCbz(opts) {
   // Xử lý xoay trang đôi nếu được bật
   const { processedItems, tempDir } = await processRotateDoublePage(allItems, rotateDoublePage, rotateThreshold, onProgress);
 
-  // Compute global pad width for flatten mode
-  const globalPadWidth = String(processedItems.length).length;
-
-  const sizedItems = [];
-  for (let gi = 0; gi < processedItems.length; gi += 1) {
-    const item = processedItems[gi];
-    let st;
-    try {
-      st = fs.statSync(item.full);
-    } catch (e) {
-      throw new Error(`Không đọc được file: ${item.baseName} (${String(e?.message || e)})`);
-    }
-    sizedItems.push({ ...item, sz: st.size, globalIdx: gi });
-  }
-
-  const segments = segmentProcessedItemsByMaxBytesWithoutSplittingChapters(sizedItems, maxBytes);
-
-  const totalParts = segments.length;
-  const totalFiles = processedItems.length;
-  const outputFiles = [];
-  let done = 0;
-  onProgress?.({ done: 0, total: totalFiles, label: '' });
-
+  let outputFiles = [];
   try {
+    const sizedItems = [];
+    for (let gi = 0; gi < processedItems.length; gi += 1) {
+      const item = processedItems[gi];
+      let st;
+      try {
+        st = fs.statSync(item.full);
+      } catch (e) {
+        throw new Error(`Không đọc được file: ${item.baseName} (${String(e?.message || e)})`);
+      }
+      sizedItems.push({ ...item, sz: st.size, globalIdx: gi });
+    }
+
+    const segments = segmentProcessedItemsByMaxBytesWithoutSplittingChapters(sizedItems, maxBytes);
+
+    const totalParts = segments.length;
+    const totalFiles = processedItems.length;
+    outputFiles = [];
+    let done = 0;
+    onProgress?.({ done: 0, total: totalFiles, label: '' });
+
     for (let i = 0; i < segments.length; i += 1) {
       const part = segments[i];
       const fileBase = `${safePartCbzBaseName(mtResolved, i + 1, totalParts)}.cbz`;
@@ -450,8 +553,11 @@ async function exportSizeSplitCbz(opts) {
           archive.append(comicInfoXml, { name: 'ComicInfo.xml' });
         }
         part.forEach((item, localIdx) => {
-          // Verify file exists before adding to archive
-          if (!fs.existsSync(item.full)) {
+          // Verify file exists and is a regular non-symlink file before adding to archive
+          try {
+            const st = fs.lstatSync(item.full);
+            if (st.isSymbolicLink() || !st.isFile()) return;
+          } catch {
             console.error(`[ExportCBZ] File not found: ${item.full}`);
             return;
           }
@@ -528,8 +634,11 @@ async function exportSingleVolumeCbz(opts) {
         archive.append(comicInfoXml, { name: 'ComicInfo.xml' });
       }
       processedItems.forEach((item, idx) => {
-        // Verify file exists before adding to archive
-        if (!fs.existsSync(item.full)) {
+        // Verify file exists and is a regular non-symlink file before adding to archive
+        try {
+          const st = fs.lstatSync(item.full);
+          if (st.isSymbolicLink() || !st.isFile()) return;
+        } catch {
           console.error(`[ExportCBZ] File not found: ${item.full}`);
           return;
         }
@@ -569,10 +678,15 @@ async function exportSingleVolumeCbz(opts) {
  * @returns {Promise<string[]>}
  */
 async function exportChaptersToCbz(opts) {
+  if (!opts || typeof opts !== 'object') {
+    throw new Error('Tham số xuất không hợp lệ.');
+  }
   const mode = opts.mode;
   if (mode === 'sizeSplit') {
-    const outputDir = String(opts.outputDir || '').trim();
-    if (!outputDir) throw new Error('Thiếu thư mục đích.');
+    if (typeof opts.outputDir !== 'string' || CONTROL_CHAR_RE.test(opts.outputDir) || !opts.outputDir.trim()) {
+      throw new Error('Thư mục đích không hợp lệ.');
+    }
+    const outputDir = opts.outputDir.trim();
     return exportSizeSplitCbz({
       baseSaveDir: opts.baseSaveDir,
       mangaTitle: opts.mangaTitle,
@@ -589,8 +703,10 @@ async function exportChaptersToCbz(opts) {
     });
   }
   if (mode === 'singleVolume') {
-    const outputFile = String(opts.outputFile || '').trim();
-    if (!outputFile) throw new Error('Thiếu đường dẫn file .cbz.');
+    if (typeof opts.outputFile !== 'string' || CONTROL_CHAR_RE.test(opts.outputFile) || !opts.outputFile.trim()) {
+      throw new Error('Đường dẫn file .cbz không hợp lệ.');
+    }
+    const outputFile = opts.outputFile.trim();
     return exportSingleVolumeCbz({
       baseSaveDir: opts.baseSaveDir,
       mangaTitle: opts.mangaTitle,
@@ -614,6 +730,7 @@ module.exports = {
   collectChapterExportItems,
   collectChapterImages,
   estimateSizeSplitCbzExport,
+  runArchiveToFile,
   segmentProcessedItemsByMaxBytesWithoutSplittingChapters,
   safePartCbzBaseName,
   zipEntryName,

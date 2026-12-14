@@ -1,3 +1,5 @@
+'use strict';
+
 /**
  * BinaryManager — Resolves NCNN-Vulkan binary paths based on OS/arch.
  *
@@ -10,6 +12,56 @@ const path = require('path');
 const fs = require('fs');
 const { getEngineConfig } = require('./engineConfigs');
 
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const SAFE_BINARY_NAME_RE = /^[A-Za-z0-9._-]+$/;
+
+function isSafeBinaryName(name) {
+  return typeof name === 'string' && SAFE_BINARY_NAME_RE.test(name) && name !== '.' && name !== '..';
+}
+
+function isPathWithinBase(baseDir, candidatePath) {
+  if (typeof baseDir !== 'string' || !baseDir || typeof candidatePath !== 'string' || !candidatePath) return false;
+  const resolvedBase = path.resolve(baseDir);
+  const resolvedCandidate = path.resolve(candidatePath);
+  const rel = path.relative(resolvedBase, resolvedCandidate);
+  return Boolean(rel) && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
+function hasSymlinkWithinBase(baseDir, filePath) {
+  const resolvedBase = path.resolve(baseDir);
+  let current = path.resolve(filePath);
+  while (current !== resolvedBase) {
+    let st;
+    try {
+      st = fs.lstatSync(current);
+    } catch {
+      return true;
+    }
+    if (st.isSymbolicLink()) return true;
+    const parent = path.dirname(current);
+    if (parent === current) return true;
+    current = parent;
+  }
+  try {
+    return fs.lstatSync(resolvedBase).isSymbolicLink();
+  } catch {
+    return true;
+  }
+}
+
+function isExistingFile(filePath, baseDir = null) {
+  if (typeof filePath !== 'string' || !filePath || CONTROL_CHAR_RE.test(filePath)) return false;
+  if (baseDir && !isPathWithinBase(baseDir, filePath)) return false;
+  try {
+    const st = fs.lstatSync(filePath);
+    if (st.isSymbolicLink() || !st.isFile()) return false;
+    if (baseDir && hasSymlinkWithinBase(baseDir, filePath)) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 class BinaryManager {
   /**
    * @param {string} resourcesPath — process.resourcesPath in packaged app,
@@ -17,8 +69,14 @@ class BinaryManager {
    * @param {string} [userDataPath] — app.getPath('userData') for dynamic download fallback
    */
   constructor(resourcesPath, userDataPath) {
-    this._resourcesPath = resourcesPath || '';
-    this._userDataPath = userDataPath || '';
+    if (typeof resourcesPath === 'string' && CONTROL_CHAR_RE.test(resourcesPath)) {
+      throw new Error('Invalid resourcesPath');
+    }
+    if (typeof userDataPath === 'string' && CONTROL_CHAR_RE.test(userDataPath)) {
+      throw new Error('Invalid userDataPath');
+    }
+    this._resourcesPath = typeof resourcesPath === 'string' ? resourcesPath.trim() : '';
+    this._userDataPath = typeof userDataPath === 'string' ? userDataPath.trim() : '';
   }
 
   /**
@@ -34,20 +92,20 @@ class BinaryManager {
     return `${platform}-${arch}`;
   }
 
-  /**
-   * Resolve full path to engine binary.
-   * @param {string} engineId — 'waifu2x' | 'realesrgan' | 'realcugan'
-   * @returns {string|null} absolute path, or null if engine unknown
-   */
-  resolveBinaryPath(engineId) {
+  _findExistingBinary(engineId) {
+    if (typeof engineId !== 'string' || !engineId || CONTROL_CHAR_RE.test(engineId)) {
+      return { cfg: null, found: null, fallback: null };
+    }
     const cfg = getEngineConfig(engineId);
-    if (!cfg) return null;
+    if (!cfg || !isSafeBinaryName(cfg.binaryName)) {
+      return { cfg: null, found: null, fallback: null };
+    }
 
     try {
       const { defaultExtrasManager } = require('../extras/ExtrasManager');
       const extrasPath = defaultExtrasManager.getUpscaleBinaryPath(cfg.binaryName);
-      if (extrasPath && fs.existsSync(extrasPath)) {
-        return extrasPath;
+      if (typeof extrasPath === 'string' && path.isAbsolute(extrasPath) && isExistingFile(extrasPath)) {
+        return { cfg, found: extrasPath, fallback: extrasPath };
       }
     } catch {}
 
@@ -56,24 +114,35 @@ class BinaryManager {
     const binaryFile = `${cfg.binaryName}${ext}`;
 
     const candidates = [
-      path.join(this._resourcesPath, 'upscale', dir, binaryFile),
-      path.join(this._resourcesPath, 'resources', 'upscale', dir, binaryFile),
+      { candidate: path.join(this._resourcesPath, 'upscale', dir, binaryFile), base: this._resourcesPath || null },
+      { candidate: path.join(this._resourcesPath, 'resources', 'upscale', dir, binaryFile), base: this._resourcesPath || null },
     ];
 
     if (this._userDataPath) {
       candidates.push(
-        path.join(this._userDataPath, 'upscale', dir, binaryFile),
-        path.join(this._userDataPath, 'resources', 'upscale', dir, binaryFile)
+        { candidate: path.join(this._userDataPath, 'upscale', dir, binaryFile), base: this._userDataPath },
+        { candidate: path.join(this._userDataPath, 'resources', 'upscale', dir, binaryFile), base: this._userDataPath },
       );
     }
 
-    for (const p of candidates) {
-      try {
-        if (fs.existsSync(p)) return p;
-      } catch {}
+    for (const { candidate, base } of candidates) {
+      if (isExistingFile(candidate, base)) {
+        return { cfg, found: candidate, fallback: candidates[0].candidate };
+      }
     }
 
-    return candidates[0];
+    return { cfg, found: null, fallback: candidates[0].candidate };
+  }
+
+  /**
+   * Resolve full path to engine binary.
+   * @param {string} engineId — 'waifu2x' | 'realesrgan' | 'realcugan'
+   * @returns {string|null} absolute path, or null if engine unknown
+   */
+  resolveBinaryPath(engineId) {
+    const { cfg, found, fallback } = this._findExistingBinary(engineId);
+    if (!cfg) return null;
+    return found || fallback;
   }
 
   /**
@@ -82,13 +151,7 @@ class BinaryManager {
    * @returns {boolean}
    */
   isBinaryAvailable(engineId) {
-    const p = this.resolveBinaryPath(engineId);
-    if (!p) return false;
-    try {
-      return fs.existsSync(p);
-    } catch {
-      return false;
-    }
+    return Boolean(this._findExistingBinary(engineId).found);
   }
 
   /**
@@ -99,10 +162,10 @@ class BinaryManager {
    */
   ensureExecutable(engineId) {
     if (process.platform === 'win32') return true;
-    const p = this.resolveBinaryPath(engineId);
-    if (!p || !fs.existsSync(p)) return false;
+    const p = this._findExistingBinary(engineId).found;
+    if (!p || !isExistingFile(p)) return false;
     try {
-      fs.chmodSync(p, '755');
+      fs.chmodSync(p, 0o755);
       return true;
     } catch {
       return false;
@@ -116,11 +179,15 @@ class BinaryManager {
    */
   removeQuarantine(engineId) {
     if (process.platform !== 'darwin') return true;
-    const p = this.resolveBinaryPath(engineId);
-    if (!p || !fs.existsSync(p)) return false;
+    const p = this._findExistingBinary(engineId).found;
+    if (!p || !isExistingFile(p)) return false;
     try {
-      const { execSync } = require('child_process');
-      execSync(`xattr -d com.apple.quarantine "${p}" 2>/dev/null || true`);
+      const { execFileSync } = require('child_process');
+      try {
+        execFileSync('xattr', ['-d', 'com.apple.quarantine', '--', p], { stdio: 'ignore', timeout: 5000 });
+      } catch {
+        /* quarantine attribute absent or not removable */
+      }
       return true;
     } catch {
       return false;

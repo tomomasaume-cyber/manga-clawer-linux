@@ -1,11 +1,17 @@
 const { getSharp } = require('../../../shared/checkSharp');
 
+const MAX_CLUSTER_ITEMS = 50000;
+const MAX_HASH_LENGTH = 256;
+
 /**
  * Compute 64-bit dHash (difference hash on 9x8 grayscale grid).
  * @param {Buffer} imageBuffer
  * @returns {Promise<string>} 64-char binary string ('0' / '1')
  */
 async function computeDHash(imageBuffer) {
+  if (!Buffer.isBuffer(imageBuffer) && !(imageBuffer instanceof Uint8Array)) {
+    throw new Error('INVALID_IMAGE_BUFFER');
+  }
   const sharp = getSharp();
   if (!sharp) throw new Error('Sharp is not available');
 
@@ -111,7 +117,8 @@ function hammingDistance(hashA, hashB) {
     !hashB ||
     typeof hashA !== 'string' ||
     typeof hashB !== 'string' ||
-    hashA.length !== hashB.length
+    hashA.length !== hashB.length ||
+    hashA.length > MAX_HASH_LENGTH
   ) {
     return 64;
   }
@@ -138,7 +145,9 @@ function hammingDistance(hashA, hashB) {
  */
 function isSimilar(hashA, hashB, maxDistance = 4) {
   if (!hashA || !hashB) return false;
-  return hammingDistance(hashA, hashB) <= maxDistance;
+  const rawMax = Number(maxDistance);
+  const safeMaxDist = Number.isFinite(rawMax) ? Math.max(0, Math.min(64, rawMax)) : 4;
+  return hammingDistance(hashA, hashB) <= safeMaxDist;
 }
 
 /**
@@ -146,6 +155,8 @@ function isSimilar(hashA, hashB, maxDistance = 4) {
  * Missing dimensions on either item return true so test fixtures / hash-only inputs still match.
  */
 function areAspectRatiosCompatible(a, b, maxRatioDiff = 0.35) {
+  const rawDiff = Number(maxRatioDiff);
+  const safeRatioDiff = Number.isFinite(rawDiff) && rawDiff >= 0 ? Math.min(10, rawDiff) : 0.35;
   const wA = Number(a?.width || 0);
   const hA = Number(a?.height || 0);
   const wB = Number(b?.width || 0);
@@ -156,7 +167,7 @@ function areAspectRatiosCompatible(a, b, maxRatioDiff = 0.35) {
   const rB = wB / hB;
   const larger = Math.max(rA, rB);
   const smaller = Math.min(rA, rB);
-  return larger / smaller <= 1 + maxRatioDiff;
+  return larger / smaller <= 1 + safeRatioDiff;
 }
 
 /**
@@ -165,15 +176,23 @@ function areAspectRatiosCompatible(a, b, maxRatioDiff = 0.35) {
  * @param {{ maxDistance?: number, maxRatioDiff?: number }} [options]
  * @returns {Array<{ representative: object, items: object[], matchType: 'exact' | 'fuzzy' }>}
  */
-function clusterSimilarImages(items, { maxDistance = 4, maxRatioDiff = 0.35 } = {}) {
+function clusterSimilarImages(items, options = {}) {
   if (!Array.isArray(items) || items.length === 0) return [];
+  const opts = options && typeof options === 'object' ? options : {};
+  const rawMaxDist = Number(opts.maxDistance);
+  const maxDistance = Number.isFinite(rawMaxDist) ? Math.max(0, Math.min(64, Math.trunc(rawMaxDist))) : 4;
+  const rawRatioDiff = Number(opts.maxRatioDiff);
+  const maxRatioDiff = Number.isFinite(rawRatioDiff) && rawRatioDiff >= 0 ? Math.min(10, rawRatioDiff) : 0.35;
+  const boundedItems = items.length > MAX_CLUSTER_ITEMS ? items.slice(0, MAX_CLUSTER_ITEMS) : items;
 
   // 1. Collapse exact hash matches while keeping incompatible aspect ratios separated
   const byExactHash = new Map();
   const baseClusters = [];
 
-  for (const item of items) {
-    if (!item?.hash) continue;
+  for (const item of boundedItems) {
+    if (!item || typeof item !== 'object' || typeof item.hash !== 'string' || !item.hash || item.hash.length > MAX_HASH_LENGTH) {
+      continue;
+    }
     let bucketList = byExactHash.get(item.hash);
     if (!bucketList) {
       bucketList = [];
@@ -327,4 +346,5 @@ module.exports = {
   isSimilar,
   areAspectRatiosCompatible,
   clusterSimilarImages,
+  MAX_CLUSTER_ITEMS,
 };

@@ -20,6 +20,64 @@ const MANGA_ID_RE = /-([a-f0-9]{24})\.html$/i;
 const MOI_NHAT_PATH = 'danh-muc/moi-nhat';
 const MOI_NHAT_MAX_PAGES_CAP = 500;
 const TOKEN_DOWNLOAD_DELAY_MS = 500;
+const CHAPTER_PAGE_CONCURRENCY = 3;
+const CHAPTER_PAGE_MAX_RETRIES = 3;
+const CHAPTER_PAGE_RETRY_DELAY_MS = 250;
+const CHAPTER_MAX_PAGES_CAP = 200;
+
+function titleComicOwnText($span) {
+  if (!$span || !$span.length) return '';
+  const $clone = $span.clone();
+  $clone.children().remove();
+  return $clone.text().trim();
+}
+
+/**
+ * Parse chapter list HTML returned by ComicVN chapter APIs into { url, title } items.
+ */
+function parseComicvnChaptersHtml(chaptersHtml, domain = DOMAIN) {
+  if (!chaptersHtml || typeof chaptersHtml !== 'string') return [];
+  const doc = cheerio.load(chaptersHtml);
+  const chapters = [];
+  doc('a[href]').each((_, a) => {
+    let href = (doc(a).attr('href') || '').trim();
+    if (!href) return;
+    const $span = doc(a).find('span.titleComic').first();
+    const title = $span.length ? titleComicOwnText($span) : doc(a).text().trim();
+    if (!/^https?:\/\//i.test(href)) {
+      href = resolveUrl(domain, href.replace(/^\//, ''));
+    }
+    chapters.push({ url: href, title: title || href });
+  });
+  return chapters;
+}
+
+function isAbortError(err, signal) {
+  return Boolean(signal?.aborted || err?.name === 'AbortError');
+}
+
+function waitWithAbort(ms, signal) {
+  if (signal?.aborted) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      cleanup();
+      resolve(true);
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      cleanup();
+      resolve(false);
+    };
+    const cleanup = () => {
+      if (signal && typeof signal.removeEventListener === 'function') {
+        signal.removeEventListener('abort', onAbort);
+      }
+    };
+    if (signal && typeof signal.addEventListener === 'function') {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+  });
+}
 
 /**
  * True when HTML shows ComicVN's login lock screen (no chapter images served).
@@ -318,24 +376,29 @@ class ComicvnService extends HtmlConnectorService {
   /**
    * Fetch HTML with cookie support.
    */
-  async fetchHtmlWithCookie(url, log) {
+  async fetchHtmlWithCookie(url, log, signal) {
     const headers = {
       'User-Agent': this.session.userAgent,
       Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
       Referer: DOMAIN,
     };
     if (this.session.cookieHeader) headers.Cookie = this.session.cookieHeader;
-    const res = await fetch(url, { headers, redirect: 'follow' });
-    this.mergeSetCookieFromResponse(res);
-    if (res.status === 401 || res.status === 403) {
-      log?.(
-        `[ComicVN] HTTP ${res.status}: Cookie hết hạn hoặc không hợp lệ. Vào Settings → Cookie đăng nhập site để cập nhật cookie ComicVN.`,
-        'error'
-      );
-      return { ok: false, error: `HTTP ${res.status}` };
+    try {
+      const res = await fetch(url, { headers, redirect: 'follow', signal });
+      this.mergeSetCookieFromResponse(res);
+      if (res.status === 401 || res.status === 403) {
+        log?.(
+          `[ComicVN] HTTP ${res.status}: Cookie hết hạn hoặc không hợp lệ. Vào Settings → Cookie đăng nhập site để cập nhật cookie ComicVN.`,
+          'error'
+        );
+        return { ok: false, error: `HTTP ${res.status}` };
+      }
+      if (!res.ok) return { ok: false, error: `HTTP ${res.status}` };
+      return { ok: true, html: await res.text() };
+    } catch (err) {
+      if (isAbortError(err, signal)) return { ok: false, aborted: true, error: 'Đã huỷ.' };
+      return { ok: false, error: String(err?.message || err) };
     }
-    if (!res.ok) return { ok: false, error: `HTTP ${res.status}` };
-    return { ok: true, html: await res.text() };
   }
 
   /**
@@ -359,9 +422,11 @@ class ComicvnService extends HtmlConnectorService {
   }
 
   /**
-   * Fetch chapters HTML from API endpoint.
+   * Fetch chapters HTML and pagination metadata from ComicVN JSON API.
    */
-  async fetchChaptersHtmlFromApi(apiUrl, refererUrl) {
+  async fetchChaptersPageFromApi(apiUrl, refererUrl, options = {}) {
+    const { signal } = options;
+    if (signal?.aborted) return { aborted: true };
     const headers = {
       'User-Agent': this.session.userAgent,
       Cookie: this.session.cookieHeader || '',
@@ -370,27 +435,175 @@ class ComicvnService extends HtmlConnectorService {
       'X-Requested-With': 'XMLHttpRequest',
     };
     try {
-      const apiRes = await fetch(apiUrl, { headers });
+      const apiRes = await fetch(apiUrl, { headers, signal });
       this.mergeSetCookieFromResponse(apiRes);
       if (!apiRes.ok) return null;
       const root = await apiRes.json();
       if (root && root.status === true && root.data && typeof root.data.chaptersHtml === 'string') {
-        return root.data.chaptersHtml;
+        const rawTotal = root.data.chaptersTotal ?? root.data.total;
+        const parsedTotal = rawTotal !== undefined && rawTotal !== null ? Number(rawTotal) : NaN;
+        return {
+          chaptersHtml: root.data.chaptersHtml,
+          chaptersTotal: Number.isFinite(parsedTotal) ? parsedTotal : undefined,
+          chaptersHasMore: Boolean(root.data.chaptersHasMore),
+          hasMore: Boolean(root.data.hasMore),
+        };
       }
-    } catch {
+    } catch (err) {
+      if (isAbortError(err, signal)) return { aborted: true };
       return null;
     }
     return null;
   }
 
   /**
+   * Fetch chapters HTML from API endpoint (backward-compatible wrapper).
+   */
+  async fetchChaptersHtmlFromApi(apiUrl, refererUrl, options = {}) {
+    const page = await this.fetchChaptersPageFromApi(apiUrl, refererUrl, options);
+    return page && typeof page.chaptersHtml === 'string' ? page.chaptersHtml : null;
+  }
+
+  /**
+   * Fetch one paginated chapter slice from /load-chapters-ajax with retries.
+   */
+  async fetchChapterPageWithRetry(mangaId, page, refererUrl, options = {}) {
+    const { signal } = options;
+    const ajaxUrl = `${DOMAIN}load-chapters-ajax?manga_id=${encodeURIComponent(mangaId)}&page=${page}`;
+    for (let attempt = 1; attempt <= CHAPTER_PAGE_MAX_RETRIES; attempt += 1) {
+      if (signal?.aborted) return { aborted: true };
+      const res = await this.fetchChaptersPageFromApi(ajaxUrl, refererUrl, { signal });
+      if (res?.aborted || signal?.aborted) return { aborted: true };
+      if (res) return res;
+      if (attempt < CHAPTER_PAGE_MAX_RETRIES) {
+        const ok = await waitWithAbort(CHAPTER_PAGE_RETRY_DELAY_MS * attempt, signal);
+        if (!ok) return { aborted: true };
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Sequentially probe chapter pages starting at startPage while hasMore remains true.
+   */
+  async probeSequentialPages(mangaId, startPage, refererUrl, { signal, pageBuckets, failedPages }) {
+    let page = startPage;
+    let maxPageLoaded = startPage - 1;
+    let hasMore = true;
+    while (hasMore && page <= CHAPTER_MAX_PAGES_CAP) {
+      const res = await this.fetchChapterPageWithRetry(mangaId, page, refererUrl, { signal });
+      if (res?.aborted || signal?.aborted) return { aborted: true, maxPageLoaded };
+      if (!res) {
+        failedPages.push(page);
+        break;
+      }
+      const parsed = parseComicvnChaptersHtml(res.chaptersHtml, DOMAIN);
+      if (parsed.length === 0) break;
+      pageBuckets.set(page, parsed);
+      if (page > maxPageLoaded) maxPageLoaded = page;
+      hasMore = Boolean(res.hasMore);
+      page += 1;
+    }
+    return { aborted: false, maxPageLoaded };
+  }
+
+  /**
+   * Fetch all chapter pages for a ComicVN series (page 1 via /thong-tin-ca-nhan,
+   * remaining pages via /load-chapters-ajax?manga_id=...&page=...).
+   */
+  async loadAllChapters(mangaId, refererUrl, options = {}) {
+    const { signal, log } = options;
+    const apiUrl = `${DOMAIN}thong-tin-ca-nhan?manga_id=${encodeURIComponent(mangaId)}`;
+    const page1 = await this.fetchChaptersPageFromApi(apiUrl, refererUrl, { signal });
+    if (page1?.aborted || signal?.aborted) return { aborted: true, chapters: [] };
+    if (!page1) return { aborted: false, chapters: [] };
+
+    const page1Chapters = parseComicvnChaptersHtml(page1.chaptersHtml, DOMAIN);
+    const hasKnownTotal = Number.isFinite(page1.chaptersTotal) && page1.chaptersTotal > 0;
+    const needsMore =
+      page1.chaptersHasMore || (hasKnownTotal && page1.chaptersTotal > page1Chapters.length);
+
+    const pageBuckets = new Map([[1, page1Chapters]]);
+    let maxPageLoaded = 1;
+    let aborted = false;
+    const failedPages = [];
+
+    if (needsMore && page1Chapters.length > 0) {
+      let probeStartPage = 2;
+      let shouldProbeTail = true;
+
+      if (hasKnownTotal) {
+        const totalPages = Math.min(
+          CHAPTER_MAX_PAGES_CAP,
+          Math.max(1, Math.ceil(page1.chaptersTotal / page1Chapters.length))
+        );
+        let lastKnownResult = totalPages === 1 ? { hasMore: page1.chaptersHasMore } : null;
+        let nextPage = 2;
+        const worker = async () => {
+          while (!aborted && !signal?.aborted) {
+            const p = nextPage;
+            nextPage += 1;
+            if (p > totalPages) return;
+            const res = await this.fetchChapterPageWithRetry(mangaId, p, refererUrl, { signal });
+            if (res?.aborted || signal?.aborted) {
+              aborted = true;
+              return;
+            }
+            if (!res) {
+              failedPages.push(p);
+              continue;
+            }
+            pageBuckets.set(p, parseComicvnChaptersHtml(res.chaptersHtml, DOMAIN));
+            if (p > maxPageLoaded) maxPageLoaded = p;
+            if (p === totalPages) lastKnownResult = res;
+          }
+        };
+        const workerCount = Math.min(CHAPTER_PAGE_CONCURRENCY, Math.max(0, totalPages - 1));
+        await Promise.all(Array.from({ length: workerCount }, () => worker()));
+        if (aborted || signal?.aborted) return { aborted: true, chapters: [] };
+
+        probeStartPage = totalPages + 1;
+        shouldProbeTail = Boolean(lastKnownResult?.hasMore);
+      }
+
+      if (shouldProbeTail) {
+        const probeRes = await this.probeSequentialPages(mangaId, probeStartPage, refererUrl, {
+          signal,
+          pageBuckets,
+          failedPages,
+        });
+        if (probeRes.aborted) return { aborted: true, chapters: [] };
+        if (probeRes.maxPageLoaded > maxPageLoaded) maxPageLoaded = probeRes.maxPageLoaded;
+      }
+    }
+
+    if (failedPages.length > 0) {
+      log?.(
+        `[ComicVN] Không tải được trang chương: ${failedPages.sort((a, b) => a - b).join(', ')}`,
+        'warn'
+      );
+    }
+
+    const chapters = [];
+    const seenUrls = new Set();
+    for (let p = 1; p <= maxPageLoaded; p += 1) {
+      const list = pageBuckets.get(p);
+      if (!list) continue;
+      for (const ch of list) {
+        if (!ch.url || seenUrls.has(ch.url)) continue;
+        seenUrls.add(ch.url);
+        chapters.push(ch);
+      }
+    }
+
+    return { aborted: false, chapters };
+  }
+
+  /**
    * Get text content from titleComic span (excluding child elements).
    */
   titleComicOwnText($span) {
-    if (!$span || !$span.length) return '';
-    const $clone = $span.clone();
-    $clone.children().remove();
-    return $clone.text().trim();
+    return titleComicOwnText($span);
   }
 
   /**
@@ -400,20 +613,27 @@ class ComicvnService extends HtmlConnectorService {
   async load(url, options = {}) {
     const trimmed = String(url || '').trim();
     if (!trimmed) return { ok: false, error: 'URL trống.' };
+    if (options.signal?.aborted) return { ok: false, aborted: true, error: 'Đã huỷ.' };
 
     // Reset session and merge cookies
     this.session.cookieHeader = '';
     this.mergeAllCookies();
 
     // Initial request to establish session
-    await this.fetchHtmlWithCookie(DOMAIN, options.log);
+    const initRes = await this.fetchHtmlWithCookie(DOMAIN, options.log, options.signal);
+    if (initRes?.aborted || options.signal?.aborted) {
+      return { ok: false, aborted: true, error: 'Đã huỷ.' };
+    }
 
     const mangaId = this.extractMangaId(trimmed);
     if (!mangaId) {
       return { ok: false, error: 'Không tìm thấy manga_id trong URL (cần ...-xxxxxxxx.html).' };
     }
 
-    const meta = await this.fetchHtmlWithCookie(trimmed, options.log);
+    const meta = await this.fetchHtmlWithCookie(trimmed, options.log, options.signal);
+    if (meta?.aborted || options.signal?.aborted) {
+      return { ok: false, aborted: true, error: 'Đã huỷ.' };
+    }
     if (!meta.ok) return { ok: false, error: meta.error || 'HTTP error' };
 
     const $ = cheerio.load(meta.html);
@@ -433,22 +653,12 @@ class ComicvnService extends HtmlConnectorService {
       }
     }
 
-    // Fetch chapters via API
-    const chapters = [];
-    const apiUrl = `${DOMAIN}thong-tin-ca-nhan?manga_id=${mangaId}`;
-    const chaptersHtml = await this.fetchChaptersHtmlFromApi(apiUrl, trimmed);
-    if (chaptersHtml) {
-      const doc = cheerio.load(chaptersHtml);
-      doc('a[href]').each((_, a) => {
-        let href = doc(a).attr('href') || '';
-        const $span = doc(a).find('span.titleComic').first();
-        const t = $span.length ? this.titleComicOwnText($span) : doc(a).text().trim();
-        if (!href) return;
-        if (!/^https?:\/\//i.test(href)) {
-          href = resolveUrl(DOMAIN, href.replace(/^\//, ''));
-        }
-        chapters.push({ url: href, title: t || href });
-      });
+    const chapterResult = await this.loadAllChapters(mangaId, trimmed, {
+      signal: options.signal,
+      log: options.log,
+    });
+    if (chapterResult.aborted) {
+      return { ok: false, aborted: true, error: 'Đã huỷ.' };
     }
 
     if (!title) return { ok: false, error: 'Không đọc được tiêu đề.' };
@@ -463,7 +673,7 @@ class ComicvnService extends HtmlConnectorService {
         siteId: 'comicvn',
         sourceLabel: LABEL,
       },
-      chapters,
+      chapters: chapterResult.chapters,
     };
   }
 
@@ -632,6 +842,7 @@ module.exports = {
   isComicvnChapterImageUrl,
   isComicvnChapterLoginLocked,
   parseComicvnImageUrls,
+  parseComicvnChaptersHtml,
   load,
   downloadChapter,
 };

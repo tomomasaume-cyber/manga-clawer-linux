@@ -1,6 +1,8 @@
 'use strict';
 
+const crypto = require('crypto');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const fg = require('fast-glob');
 const logger = require('../../shared/logger').createLogger('CropImage');
@@ -10,10 +12,119 @@ const IMAGE_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif', '.avif']);
 const IMAGE_GLOB = '*.{jpg,jpeg,png,webp,gif,avif}';
 const IMAGE_GLOB_REC = '**/*.{jpg,jpeg,png,webp,gif,avif}';
 const FORMAT_EXT = { jpg: '.jpg', png: '.png', webp: '.webp', avif: '.avif', original: null };
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const MAX_IMAGE_FILE_BYTES = 100 * 1024 * 1024;
+const DARWIN_SYSTEM_SYMLINK_PARENTS = new Set(['/var', '/tmp', '/etc']);
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+function hasControlChars(val) {
+  return typeof val === 'string' && CONTROL_CHAR_RE.test(val);
+}
+
+function isSymlinkSync(filePath) {
+  try {
+    return fs.lstatSync(filePath).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+function hasUnsafeParentDir(targetPath) {
+  let cur = path.dirname(path.resolve(targetPath));
+  while (true) {
+    if (!((process.platform === 'darwin' || os.type() === 'Darwin') && DARWIN_SYSTEM_SYMLINK_PARENTS.has(cur))) {
+      try {
+        const st = fs.lstatSync(cur);
+        if (st.isSymbolicLink() || !st.isDirectory()) return true;
+      } catch (err) {
+        if (!err || err.code !== 'ENOENT') return true;
+      }
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return false;
+}
+
+function ensureSafeDirSync(dirPath) {
+  if (hasUnsafeParentDir(dirPath)) {
+    throw new Error('Refusing symlink output directory');
+  }
+  let st = null;
+  try {
+    st = fs.lstatSync(dirPath);
+  } catch (err) {
+    if (!err || err.code !== 'ENOENT') throw err;
+  }
+  if (st) {
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error('Refusing symlink output directory');
+    }
+    return;
+  }
+  fs.mkdirSync(dirPath, { recursive: true });
+  const created = fs.lstatSync(dirPath);
+  if (created.isSymbolicLink() || !created.isDirectory()) {
+    throw new Error('Refusing symlink output directory');
+  }
+}
+
+function isSafeRegularFileSync(filePath) {
+  if (typeof filePath !== 'string' || !filePath.trim() || hasControlChars(filePath)) {
+    return false;
+  }
+  const clean = filePath.trim();
+  if (hasUnsafeParentDir(clean)) {
+    return false;
+  }
+  try {
+    const st = fs.lstatSync(clean);
+    return !st.isSymbolicLink() && st.isFile() && st.size <= MAX_IMAGE_FILE_BYTES;
+  } catch {
+    return false;
+  }
+}
+
+async function assertSafeInputFile(filePath) {
+  if (typeof filePath !== 'string' || !filePath.trim() || hasControlChars(filePath)) {
+    throw new Error('Invalid input image path');
+  }
+  const clean = filePath.trim();
+  if (hasUnsafeParentDir(clean)) {
+    throw new Error('Refusing symlink or non-regular input file');
+  }
+  const st = await fs.promises.lstat(clean);
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new Error('Refusing symlink or non-regular input file');
+  }
+  if (st.size > MAX_IMAGE_FILE_BYTES) {
+    throw new Error('Input image exceeds maximum allowed size');
+  }
+  return st;
+}
+
+async function assertSafeOutputTarget(targetPath) {
+  if (typeof targetPath !== 'string' || !targetPath.trim() || hasControlChars(targetPath)) {
+    throw new Error('Invalid output path');
+  }
+  if (isSymlinkSync(path.dirname(targetPath)) || hasUnsafeParentDir(targetPath)) {
+    throw new Error('Refusing symlink output directory');
+  }
+  let st = null;
+  try {
+    st = await fs.promises.lstat(targetPath);
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return;
+    throw err;
+  }
+  if (st.isSymbolicLink()) {
+    throw new Error('Refusing to overwrite symlink output target');
+  }
+}
 
 function normalizeExt(ext) {
   const e = String(ext || '').toLowerCase();
@@ -31,15 +142,36 @@ function resolveOutputExt(sourceExt, outputFormat) {
 }
 
 function resolveTargetDir({ sourceDir, absolutePath, inPlace, outputDir, isFilesMode }) {
+  if (typeof absolutePath !== 'string' || !absolutePath.trim() || hasControlChars(absolutePath)) {
+    throw new Error('Invalid path parameter');
+  }
+  if (sourceDir !== undefined && sourceDir !== null && (typeof sourceDir !== 'string' || hasControlChars(sourceDir))) {
+    throw new Error('Invalid path parameter');
+  }
+  if (outputDir !== undefined && outputDir !== null && (typeof outputDir !== 'string' || hasControlChars(outputDir))) {
+    throw new Error('Invalid path parameter');
+  }
   if (inPlace) {
     return path.dirname(absolutePath);
+  }
+  if (!outputDir || !outputDir.trim()) {
+    throw new Error('Missing output directory');
   }
   if (isFilesMode) {
     return outputDir;
   }
+  const relCheck = path.relative(path.resolve(sourceDir), path.resolve(absolutePath));
+  if (!relCheck || relCheck === '..' || relCheck.startsWith(`..${path.sep}`) || path.isAbsolute(relCheck)) {
+    throw new Error('Input path escapes source directory');
+  }
   const rel = path.relative(sourceDir, absolutePath);
   const relDir = path.dirname(rel);
-  return relDir === '.' ? outputDir : path.join(outputDir, relDir);
+  const targetDir = relDir === '.' ? outputDir : path.join(outputDir, relDir);
+  const outRel = path.relative(path.resolve(outputDir), path.resolve(targetDir));
+  if (outRel === '..' || outRel.startsWith(`..${path.sep}`) || path.isAbsolute(outRel)) {
+    throw new Error('Output path escapes output directory');
+  }
+  return targetDir;
 }
 
 function applyFormat(pipeline, targetExt, quality = 90, isGrayscale = false) {
@@ -258,14 +390,20 @@ function resolveCropBox({ width, height, cropMode, options = {}, rawPixels = nul
 /**
  * Scan source directory or files for image cropping.
  */
-async function scanForCrop({
-  sourceDir = '',
-  sourceFiles = [],
-  includeSubfolders = true,
-  maxDepth = 5,
-  cropMode = 'autoTrim',
-  options = {},
-}) {
+async function scanForCrop(opts = {}) {
+  const safeOpts = opts && typeof opts === 'object' ? opts : {};
+  const {
+    sourceDir: rawSourceDir = '',
+    sourceFiles = [],
+    includeSubfolders = true,
+    maxDepth = 5,
+    cropMode = 'autoTrim',
+    options = {},
+  } = safeOpts;
+  if (rawSourceDir !== undefined && rawSourceDir !== null && (typeof rawSourceDir !== 'string' || hasControlChars(rawSourceDir))) {
+    return { ok: false, error: 'Invalid source directory', images: [], stats: { total: 0, willCrop: 0, ok: 0 } };
+  }
+  const sourceDir = typeof rawSourceDir === 'string' ? rawSourceDir.trim() : '';
   const sharp = getSharp();
   if (!sharp) {
     throw new Error('Sharp module is not available');
@@ -275,17 +413,38 @@ async function scanForCrop({
   const isFilesMode = Array.isArray(sourceFiles) && sourceFiles.length > 0;
 
   if (isFilesMode) {
-    filePaths = sourceFiles.filter((p) => typeof p === 'string' && isImageExt(path.extname(p)));
-  } else if (sourceDir && fs.existsSync(sourceDir)) {
-    const pattern = includeSubfolders ? IMAGE_GLOB_REC : IMAGE_GLOB;
-    const matched = await fg(pattern, {
-      cwd: sourceDir,
-      absolute: true,
-      caseSensitiveMatch: false,
-      deep: includeSubfolders ? maxDepth : 1,
-      onlyFiles: true,
-    });
-    filePaths = matched.sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }));
+    filePaths = sourceFiles.filter(
+      (p) => typeof p === 'string' && !hasControlChars(p) && isImageExt(path.extname(p)) && isSafeRegularFileSync(p)
+    );
+    if (filePaths.length === 0) {
+      return { ok: false, error: 'Invalid source directory', images: [], stats: { total: 0, willCrop: 0, ok: 0 } };
+    }
+  } else if (sourceDir) {
+    if (hasUnsafeParentDir(sourceDir)) {
+      return { ok: false, error: 'Invalid source directory', images: [], stats: { total: 0, willCrop: 0, ok: 0 } };
+    }
+    let dirStat = null;
+    try {
+      dirStat = fs.lstatSync(sourceDir);
+    } catch {
+      dirStat = null;
+    }
+    if (dirStat && (dirStat.isSymbolicLink() || !dirStat.isDirectory())) {
+      return { ok: false, error: 'Invalid source directory', images: [], stats: { total: 0, willCrop: 0, ok: 0 } };
+    }
+    if (dirStat) {
+      const pattern = includeSubfolders ? IMAGE_GLOB_REC : IMAGE_GLOB;
+      const clampedDepth = Math.max(1, Math.min(10, Number(maxDepth) || 5));
+      const matched = await fg(pattern, {
+        cwd: sourceDir,
+        absolute: true,
+        caseSensitiveMatch: false,
+        deep: includeSubfolders ? clampedDepth : 1,
+        onlyFiles: true,
+        followSymbolicLinks: false,
+      });
+      filePaths = matched.sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }));
+    }
   }
 
   const results = [];
@@ -293,6 +452,7 @@ async function scanForCrop({
 
   for (const absPath of filePaths) {
     try {
+      await assertSafeInputFile(absPath);
       const relPath = sourceDir ? path.relative(sourceDir, absPath) : path.basename(absPath);
       const meta = await sharp(absPath).metadata();
       const W = meta.width || 0;
@@ -393,6 +553,7 @@ async function scanForCrop({
  * Generate preview data URL of cropped image.
  */
 async function previewCrop(imagePath, cropBox) {
+  await assertSafeInputFile(imagePath);
   const sharp = getSharp();
   if (!sharp) throw new Error('Sharp module is not available');
 
@@ -436,18 +597,33 @@ function resetCropCancel() {
 /**
  * Batch crop images.
  */
-async function cropBatch({
-  sourceDir = '',
-  sourceFiles = [],
-  outputDir = null,
-  inPlace = false,
-  outputFormat = 'original',
-  cropSettings = {},
-  customCropBoxes = {},
-  selectedPaths = null,
-  excludedPaths = [],
-  onProgress = () => {},
-}) {
+async function cropBatch(opts = {}) {
+  if (!opts || typeof opts !== 'object') {
+    return { ok: false, cropped: 0, skipped: 0, failed: 0, cancelled: false, errors: [{ error: 'Invalid parameters' }] };
+  }
+  const {
+    sourceDir: rawSourceDir = '',
+    sourceFiles = [],
+    outputDir: rawOutputDir = null,
+    inPlace = false,
+    outputFormat = 'original',
+    cropSettings = {},
+    customCropBoxes = {},
+    selectedPaths = null,
+    excludedPaths = [],
+    onProgress = () => {},
+  } = opts;
+  if (
+    (rawSourceDir !== undefined && rawSourceDir !== null && (typeof rawSourceDir !== 'string' || hasControlChars(rawSourceDir)))
+    || (rawOutputDir !== undefined && rawOutputDir !== null && (typeof rawOutputDir !== 'string' || hasControlChars(rawOutputDir)))
+  ) {
+    return { ok: false, cropped: 0, skipped: 0, failed: 0, cancelled: false, errors: [{ error: 'Invalid path parameter' }] };
+  }
+  const sourceDir = typeof rawSourceDir === 'string' ? rawSourceDir.trim() : '';
+  const outputDir = typeof rawOutputDir === 'string' && rawOutputDir.trim() ? path.resolve(rawOutputDir.trim()) : null;
+  if (!inPlace && outputDir && (isSymlinkSync(outputDir) || hasUnsafeParentDir(outputDir))) {
+    return { ok: false, cropped: 0, skipped: 0, failed: 0, cancelled: false, errors: [{ error: 'Refusing symlink output directory' }] };
+  }
   const sharp = getSharp();
   if (!sharp) {
     return { ok: false, cropped: 0, skipped: 0, failed: 0, cancelled: false, errors: [{ error: 'Sharp not available' }] };
@@ -474,6 +650,9 @@ async function cropBatch({
     cropMode: cropSettings.cropMode || 'autoTrim',
     options: cropSettings,
   });
+  if (!scanResult.ok) {
+    return { ok: false, cropped: 0, skipped: 0, failed: 0, cancelled: false, errors: [{ error: scanResult.error || 'Scan failed' }] };
+  }
 
   const allImages = scanResult.images || [];
 
@@ -494,8 +673,12 @@ async function cropBatch({
     return { ok: true, cropped: 0, skipped: 0, failed: 0, cancelled: false, errors: [] };
   }
 
-  if (!inPlace && outputDir && !fs.existsSync(outputDir)) {
-    fs.mkdirSync(outputDir, { recursive: true });
+  if (!inPlace && outputDir) {
+    try {
+      ensureSafeDirSync(outputDir);
+    } catch (dirErr) {
+      return { ok: false, cropped: 0, skipped: 0, failed: 0, cancelled: false, errors: [{ error: dirErr.message || 'Refusing symlink output directory' }] };
+    }
   }
 
   let croppedCount = 0;
@@ -516,6 +699,7 @@ async function cropBatch({
       const absPath = item.absolutePath;
 
       try {
+        const srcStat = await assertSafeInputFile(absPath);
         const targetDir = resolveTargetDir({
           sourceDir,
           absolutePath: absPath,
@@ -523,10 +707,7 @@ async function cropBatch({
           outputDir,
           isFilesMode,
         });
-
-        if (!fs.existsSync(targetDir)) {
-          fs.mkdirSync(targetDir, { recursive: true });
-        }
+        ensureSafeDirSync(targetDir);
 
         const srcExt = path.extname(absPath);
         const outExt = resolveOutputExt(srcExt, outputFormat);
@@ -534,7 +715,10 @@ async function cropBatch({
         const finalPath = path.join(targetDir, `${baseName}${outExt}`);
 
         // Determine effective crop box: custom box wins over default box
-        const effectiveBox = customCropBoxes[absPath] || item.cropBox || {
+        const customBox = customCropBoxes && typeof customCropBoxes === 'object' && Object.prototype.hasOwnProperty.call(customCropBoxes, absPath)
+          ? customCropBoxes[absPath]
+          : null;
+        const effectiveBox = customBox || item.cropBox || {
           left: 0,
           top: 0,
           width: item.width,
@@ -551,13 +735,10 @@ async function cropBatch({
         if (isUnchanged && inPlace) {
           skippedCount++;
         } else {
+          await assertSafeOutputTarget(finalPath);
           // Safe write via temporary file
-          const tempPath = path.join(targetDir, `.${baseName}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`);
-          let originalSize = null;
-          try {
-            const stat = await fs.promises.stat(absPath);
-            originalSize = stat.size || null;
-          } catch (_) {}
+          const tempPath = path.join(targetDir, `.${baseName}.${process.pid}.${Date.now()}.${crypto.randomBytes(6).toString('hex')}.tmp`);
+          const originalSize = srcStat.size || null;
 
           let isGrayscale = false;
           try {
@@ -583,10 +764,15 @@ async function cropBatch({
             }
           }
 
-          await fs.promises.writeFile(tempPath, buffer);
-
-          // Atomic rename / overwrite
-          await fs.promises.rename(tempPath, finalPath);
+          try {
+            await fs.promises.writeFile(tempPath, buffer, { flag: 'wx', mode: 0o600 });
+            await assertSafeOutputTarget(finalPath);
+            // Atomic rename / overwrite
+            await fs.promises.rename(tempPath, finalPath);
+          } catch (writeErr) {
+            try { await fs.promises.unlink(tempPath); } catch {}
+            throw writeErr;
+          }
           croppedCount++;
         }
       } catch (err) {

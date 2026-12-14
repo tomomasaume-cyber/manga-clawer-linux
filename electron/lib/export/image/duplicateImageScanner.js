@@ -1,3 +1,5 @@
+'use strict';
+
 /**
  * Quét ảnh trùng nội dung (dHash) và phân tích thông minh (tuỳ chọn smartMode).
  * Hỗ trợ tìm chính xác (classic) hoặc mờ theo ngưỡng Hamming + QR/Credit/Banner/Trang trống (smartMode).
@@ -13,6 +15,32 @@ const { detectBlankPage, classifyBlankFromRaw } = require('./detectors/blankPage
 const { detectBanner } = require('./detectors/bannerDetector');
 const qrDetector = require('./detectors/qrDetector');
 const { detectEdgeCreditPages, isEdgePage } = require('./detectors/edgeRepetitionDetector');
+
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const MAX_SCAN_IMAGE_BYTES = 100 * 1024 * 1024;
+const DARWIN_SYSTEM_SYMLINK_PARENTS = new Set(['/var', '/tmp', '/etc']);
+
+function isContainedRel(rel) {
+  return Boolean(rel) && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
+function hasUnsafeParentDir(targetPath) {
+  let cur = path.dirname(path.resolve(targetPath));
+  while (true) {
+    if (!((process.platform === 'darwin' || os.type() === 'Darwin') && DARWIN_SYSTEM_SYMLINK_PARENTS.has(cur))) {
+      try {
+        const st = fs.lstatSync(cur);
+        if (st.isSymbolicLink() || !st.isDirectory()) return true;
+      } catch (err) {
+        if (!err || err.code !== 'ENOENT') return true;
+      }
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return false;
+}
 
 let activeScanToken = null;
 
@@ -38,8 +66,10 @@ async function calculateImageHashAndMetadata(
   { smartMode = false, isEdge = false, qrCacheByHash = null } = {}
 ) {
   try {
-    const stat = await fs.promises.stat(filePath);
-    if (stat.size === 0) return null;
+    if (typeof filePath !== 'string' || !filePath || CONTROL_CHAR_RE.test(filePath)) return null;
+    if (hasUnsafeParentDir(filePath)) return null;
+    const stat = await fs.promises.lstat(filePath);
+    if (stat.isSymbolicLink() || !stat.isFile() || stat.size === 0 || stat.size > MAX_SCAN_IMAGE_BYTES) return null;
 
     // Đọc buffer trước để tránh sharp memory-map và lock file trên Windows
     const fileBuffer = await fs.promises.readFile(filePath);
@@ -179,15 +209,19 @@ async function calculateImageHashAndMetadata(
  * Có ít nhất một ảnh dưới dir (đệ quy tối đa `maxDepth` cấp dưới dir).
  */
 function hasAnyImageUnder(dirPath, maxDepth = 5) {
-  const abs = path.resolve(dirPath);
+  if (typeof dirPath !== 'string' || !dirPath.trim() || CONTROL_CHAR_RE.test(dirPath)) return false;
+  const abs = path.resolve(dirPath.trim());
+  if (hasUnsafeParentDir(abs)) return false;
   try {
-    if (!fs.statSync(abs).isDirectory()) return false;
+    const st = fs.lstatSync(abs);
+    if (st.isSymbolicLink() || !st.isDirectory()) return false;
   } catch {
     return false;
   }
   const found = fg.sync(IMAGE_GLOB_REC, {
     cwd: abs,
     onlyFiles: true,
+    followSymbolicLinks: false,
     dot: false,
     deep: maxDepth,
     suppressErrors: true,
@@ -199,14 +233,18 @@ function hasAnyImageUnder(dirPath, maxDepth = 5) {
  * Một "bucket" = một thư mục chương (hoặc thư mục chỉ chứa ảnh).
  */
 function expandScanBuckets(rootPath) {
-  const abs = path.resolve(String(rootPath || '').trim());
+  if (typeof rootPath !== 'string' || CONTROL_CHAR_RE.test(rootPath)) return [];
+  const raw = rootPath.trim();
+  if (!raw) return [];
+  const abs = path.resolve(raw);
+  if (hasUnsafeParentDir(abs)) return [];
   let st;
   try {
-    st = fs.statSync(abs);
+    st = fs.lstatSync(abs);
   } catch {
     return [];
   }
-  if (!st.isDirectory()) return [];
+  if (st.isSymbolicLink() || !st.isDirectory()) return [];
 
   let entries;
   try {
@@ -215,8 +253,24 @@ function expandScanBuckets(rootPath) {
     return [];
   }
 
-  const imagesHere = entries.filter((e) => e.isFile() && isImageFileName(e.name));
-  const subdirs = entries.filter((e) => e.isDirectory() && !e.name.startsWith('.'));
+  const imagesHere = [];
+  const subdirs = [];
+  for (const e of entries) {
+    if (typeof e.isSymbolicLink === 'function' && e.isSymbolicLink()) continue;
+    const entryFull = path.join(abs, e.name);
+    let entryStat;
+    try {
+      entryStat = fs.lstatSync(entryFull);
+    } catch {
+      continue;
+    }
+    if (entryStat.isSymbolicLink()) continue;
+    if (entryStat.isFile() && isImageFileName(e.name)) {
+      imagesHere.push(e);
+    } else if (entryStat.isDirectory() && !e.name.startsWith('.')) {
+      subdirs.push(e);
+    }
+  }
 
   if (subdirs.length === 0) {
     if (imagesHere.length || hasAnyImageUnder(abs, 5)) {
@@ -265,7 +319,7 @@ function computeRelativePath(fullPath, fallbackName, roots, baseDir) {
     for (const root of roots) {
       try {
         const r = path.relative(root, fullPath);
-        if (r && !r.startsWith('..')) {
+        if (isContainedRel(r)) {
           return path.join(path.basename(root), r);
         }
       } catch {
@@ -275,7 +329,7 @@ function computeRelativePath(fullPath, fallbackName, roots, baseDir) {
   } else if (baseDir) {
     try {
       const r = path.relative(baseDir, fullPath);
-      if (r && !r.startsWith('..')) return r;
+      if (isContainedRel(r)) return r;
     } catch {
       // ignore
     }
@@ -303,6 +357,7 @@ async function findDuplicatesInDirectory(dirPath, opts = {}, onProgress = null) 
       paths = await fg.glob(patterns, {
         cwd: abs,
         onlyFiles: true,
+        followSymbolicLinks: false,
         absolute: true,
         dot: false,
         deep,
@@ -433,10 +488,16 @@ async function scanDuplicateImages(rootPaths, options = {}, onProgress = null) {
 
   try {
     const roots = Array.isArray(rootPaths)
-      ? rootPaths.map((p) => String(p || '').trim()).filter(Boolean)
+      ? rootPaths
+          .filter((p) => typeof p === 'string' && !CONTROL_CHAR_RE.test(p))
+          .map((p) => p.trim())
+          .filter(Boolean)
       : [];
     const files = Array.isArray(options?.files)
-      ? options.files.map((p) => String(p || '').trim()).filter(Boolean)
+      ? options.files
+          .filter((p) => typeof p === 'string' && !CONTROL_CHAR_RE.test(p))
+          .map((p) => p.trim())
+          .filter(Boolean)
       : [];
     const smartMode = Boolean(options?.smartMode);
     const maxHammingDistance = Number.isFinite(options?.maxHammingDistance)
@@ -464,7 +525,9 @@ async function scanDuplicateImages(rootPaths, options = {}, onProgress = null) {
         .filter((fp) => {
           try {
             const abs = path.resolve(fp);
-            return fs.existsSync(abs) && fs.statSync(abs).isFile() && isImageFileName(abs);
+            if (hasUnsafeParentDir(abs)) return false;
+            const st = fs.lstatSync(abs);
+            return !st.isSymbolicLink() && st.isFile() && isImageFileName(abs);
           } catch {
             return false;
           }
@@ -488,8 +551,10 @@ async function scanDuplicateImages(rootPaths, options = {}, onProgress = null) {
       if (isScanAborted()) break;
       if (!scanOpts.recursive) {
         const absRoot = path.resolve(String(root || '').trim());
+        if (hasUnsafeParentDir(absRoot)) continue;
         try {
-          if (fs.statSync(absRoot).isDirectory() && !seenBuckets.has(absRoot)) {
+          const st = fs.lstatSync(absRoot);
+          if (!st.isSymbolicLink() && st.isDirectory() && !seenBuckets.has(absRoot)) {
             seenBuckets.add(absRoot);
             allBuckets.push({ id: absRoot, label: path.basename(absRoot), dirPath: absRoot });
           }
@@ -520,6 +585,7 @@ async function scanDuplicateImages(rootPaths, options = {}, onProgress = null) {
         paths = await fg.glob(patterns, {
           cwd: abs,
           onlyFiles: true,
+          followSymbolicLinks: false,
           absolute: true,
           dot: false,
           deep,
@@ -527,6 +593,14 @@ async function scanDuplicateImages(rootPaths, options = {}, onProgress = null) {
         });
         paths = paths
           .map((p) => path.resolve(p))
+          .filter((p) => {
+            try {
+              const st = fs.lstatSync(p);
+              return !st.isSymbolicLink() && st.isFile();
+            } catch {
+              return false;
+            }
+          })
           .sort((a, b2) => a.localeCompare(b2, undefined, { numeric: true }));
       } catch {
         paths = [];
@@ -887,17 +961,31 @@ async function scanDuplicateImages(rootPaths, options = {}, onProgress = null) {
 }
 
 function isPathUnderAllowedRoots(filePath, allowedRoots) {
-  const resolved = path.resolve(filePath);
+  if (typeof filePath !== 'string' || CONTROL_CHAR_RE.test(filePath)) return false;
+  const rawFile = filePath.trim();
+  if (!rawFile || !Array.isArray(allowedRoots) || allowedRoots.length === 0) return false;
+  const resolved = path.resolve(rawFile);
   const isWin = process.platform === 'win32';
   const resolvedNorm = isWin ? resolved.toLowerCase() : resolved;
   for (const root of allowedRoots) {
-    const r = path.resolve(String(root || '').trim());
+    if (typeof root !== 'string' || CONTROL_CHAR_RE.test(root)) continue;
+    const rawRoot = root.trim();
+    if (!rawRoot) continue;
+    const r = path.resolve(rawRoot);
     const rNorm = isWin ? r.toLowerCase() : r;
     if (resolvedNorm === rNorm) return true;
     const rel = path.relative(rNorm, resolvedNorm);
-    if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) return true;
+    if (isContainedRel(rel)) return true;
   }
   return false;
+}
+
+function tryRealpath(targetPath) {
+  try {
+    return fs.realpathSync(targetPath);
+  } catch {
+    return path.resolve(targetPath);
+  }
 }
 
 /**
@@ -906,14 +994,43 @@ function isPathUnderAllowedRoots(filePath, allowedRoots) {
  */
 async function deleteFilesUnderRoots(pathsToDelete, allowedRoots) {
   const { shell } = require('electron');
-  const roots = (allowedRoots || []).map((p) => path.resolve(String(p || '').trim())).filter(Boolean);
+  const roots = (Array.isArray(allowedRoots) ? allowedRoots : [])
+    .filter((p) => typeof p === 'string' && !CONTROL_CHAR_RE.test(p))
+    .map((p) => p.trim())
+    .filter(Boolean)
+    .map((p) => path.resolve(p));
+  const realRoots = roots.map(tryRealpath);
   const deleted = [];
   const errors = [];
 
-  for (const p of pathsToDelete) {
-    const full = path.resolve(String(p || '').trim());
+  for (const p of pathsToDelete || []) {
+    if (typeof p !== 'string' || CONTROL_CHAR_RE.test(p) || !p.trim()) {
+      errors.push({ path: '', error: 'Đường dẫn không hợp lệ.' });
+      continue;
+    }
+    const raw = p.trim();
+    const full = path.resolve(raw);
+    if (hasUnsafeParentDir(full)) {
+      errors.push({ path: full, error: 'Không cho phép xóa tệp qua thư mục symlink.' });
+      continue;
+    }
     if (!isPathUnderAllowedRoots(full, roots)) {
       errors.push({ path: full, error: 'Không nằm trong thư mục đã quét.' });
+      continue;
+    }
+    try {
+      const lstat = fs.lstatSync(full);
+      if (lstat.isSymbolicLink() || lstat.isDirectory()) {
+        errors.push({ path: full, error: 'Không cho phép xóa thư mục gốc hoặc symlink.' });
+        continue;
+      }
+      const realTarget = fs.realpathSync(full);
+      if (!isPathUnderAllowedRoots(realTarget, realRoots)) {
+        errors.push({ path: full, error: 'Không nằm trong thư mục đã quét.' });
+        continue;
+      }
+    } catch (statErr) {
+      errors.push({ path: full, error: statErr?.message || String(statErr) });
       continue;
     }
     try {
@@ -944,13 +1061,13 @@ async function listImportedImages({ sourceDir, folders, sourceFiles, includeSubf
 
   if (Array.isArray(sourceFiles) && sourceFiles.length > 0) {
     for (const fp of sourceFiles) {
-      if (!isImageFileName(fp)) continue;
+      if (typeof fp !== 'string' || CONTROL_CHAR_RE.test(fp) || !isImageFileName(fp)) continue;
       try {
-        const fullPath = path.resolve(String(fp || '').trim());
-        if (seenPaths.has(fullPath)) continue;
+        const fullPath = path.resolve(fp.trim());
+        if (seenPaths.has(fullPath) || hasUnsafeParentDir(fullPath)) continue;
         seenPaths.add(fullPath);
-        const st = fs.statSync(fullPath);
-        if (st.isFile()) {
+        const st = fs.lstatSync(fullPath);
+        if (!st.isSymbolicLink() && st.isFile()) {
           files.push({
             name: path.basename(fullPath),
             fullPath,
@@ -974,12 +1091,20 @@ async function listImportedImages({ sourceDir, folders, sourceFiles, includeSubf
     const isMultiRoot = dirs.length > 1;
 
     for (const dir of dirs) {
-      const root = path.resolve(String(dir || '').trim());
-      if (!fs.existsSync(root)) continue;
+      if (typeof dir !== 'string' || CONTROL_CHAR_RE.test(dir) || !dir.trim()) continue;
+      const root = path.resolve(dir.trim());
+      if (hasUnsafeParentDir(root)) continue;
+      try {
+        const rootSt = fs.lstatSync(root);
+        if (rootSt.isSymbolicLink() || !rootSt.isDirectory()) continue;
+      } catch {
+        continue;
+      }
       const rootBaseName = path.basename(root);
       const entries = await fg(pattern, {
         cwd: root,
         onlyFiles: true,
+        followSymbolicLinks: false,
         absolute: true,
         deep: includeSubfolders ? 8 : 1,
       });
@@ -989,11 +1114,12 @@ async function listImportedImages({ sourceDir, folders, sourceFiles, includeSubf
           if (seenPaths.has(fullPath)) continue;
           seenPaths.add(fullPath);
 
-          const st = fs.statSync(fullPath);
+          const st = fs.lstatSync(fullPath);
+          if (st.isSymbolicLink() || !st.isFile()) continue;
           let rel = path.basename(fullPath);
           try {
             const r = path.relative(root, fullPath);
-            if (r && !r.startsWith('..')) {
+            if (isContainedRel(r)) {
               rel = isMultiRoot ? path.join(rootBaseName, r) : r;
             }
           } catch {

@@ -8,6 +8,37 @@
  * - Optional Madara /ajax/chapters/ POST fallback, MangaStream ts_reader JSON, and fetchLatestUpdates
  */
 
+'use strict';
+
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const SAFE_DOMAIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
+const MAX_DOMAINS = 20;
+const MAX_SELECTOR_LEN = 512;
+const MAX_NAME_LEN = 200;
+const MAX_ID_LEN = 64;
+
+function _isPrivateOrUnsafeHost(host) {
+  let h = String(host || '').trim().toLowerCase();
+  if (!h) return true;
+  if (h.startsWith('[') && h.endsWith(']')) h = h.slice(1, -1);
+  if (h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.internal')) {
+    return true;
+  }
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(h)) {
+    const parts = h.split('.').map(Number);
+    if (parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+    const [a, b] = parts;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    return true; // disallow raw IPv4 literals in plugin domains/templates
+  }
+  if (h.includes(':')) return true; // disallow raw IPv6 literals
+  return false;
+}
+
 class PluginCodeGenerator {
   /**
    * Generate plugin source code from analysis results.
@@ -17,40 +48,91 @@ class PluginCodeGenerator {
    * @param {boolean} [params.includeLatestUpdates=true]
    * @returns {string} Plugin source code
    */
-  generate({ siteInfo, detected = {}, includeLatestUpdates = true }) {
-    const id = this._sanitizeId(siteInfo.id);
-    const name = this._escapeString(siteInfo.name);
-    const baseUrl = String(siteInfo.baseUrl || '');
-    const domains = Array.isArray(siteInfo.domains) && siteInfo.domains.length > 0
-      ? siteInfo.domains
-      : [siteInfo.hostname];
+  generate(params) {
+    const safeParams = params && typeof params === 'object' ? params : {};
+    const siteInfo = safeParams.siteInfo && typeof safeParams.siteInfo === 'object' ? safeParams.siteInfo : {};
+    const detected = safeParams.detected && typeof safeParams.detected === 'object' ? safeParams.detected : {};
+    const includeLatestUpdates = safeParams.includeLatestUpdates !== false;
 
-    const titleSelector = detected.titleSelector || 'h1';
-    const coverSelector = detected.coverSelector || 'meta[property="og:image"]';
-    const authorSelector = detected.authorSelector || null;
-    const descriptionSelector = detected.descriptionSelector || null;
-    const chapterSelector = detected.chapterSelector || 'a[href*="chapter"]';
+    const id = this._sanitizeId(siteInfo.id).slice(0, MAX_ID_LEN) || 'unknown';
+    const rawName = String(siteInfo.name || 'Unknown Plugin').slice(0, MAX_NAME_LEN);
+    const name = this._escapeString(rawName);
+    const rawDomains = Array.isArray(siteInfo.domains) ? siteInfo.domains : [siteInfo.hostname];
+    const seenDomains = new Set();
+    const domains = [];
+    for (const rawDom of rawDomains) {
+      const cleanDom = this._sanitizeDomain(rawDom);
+      if (cleanDom && !seenDomains.has(cleanDom)) {
+        seenDomains.add(cleanDom);
+        domains.push(cleanDom);
+        if (domains.length >= MAX_DOMAINS) break;
+      }
+    }
+    if (domains.length === 0) {
+      const fallbackDom = this._sanitizeDomain(siteInfo.hostname);
+      domains.push(fallbackDom || 'example.com');
+    }
+
+    const sanitizedBase = this._sanitizeBaseUrl(siteInfo.baseUrl);
+    const normalizedBaseUrl = sanitizedBase || `https://${domains[0]}`;
+
+    const asSelector = (val, fallback = null) =>
+      typeof val === 'string' && !CONTROL_CHAR_RE.test(val) && val.trim().length > 0
+        ? val.trim().slice(0, MAX_SELECTOR_LEN)
+        : fallback;
+
+    const titleSelector = asSelector(detected.titleSelector, 'h1');
+    const coverSelector = asSelector(detected.coverSelector, 'meta[property="og:image"]');
+    const authorSelector = asSelector(detected.authorSelector, null);
+    const descriptionSelector = asSelector(detected.descriptionSelector, null);
+    const chapterSelector = asSelector(detected.chapterSelector, 'a[href*="chapter"]');
     const chapterOrder = detected.chapterOrder === 'asc' ? 'asc' : 'desc';
     const madaraAjaxChapters = Boolean(detected.madaraAjaxChapters);
-    const chapterStrategy = detected.chapterStrategy || 'html';
-    const chapterPagination = detected.chapterPagination || null;
+    let chapterStrategy = asSelector(detected.chapterStrategy, 'html');
+    const rawPag = detected.chapterPagination || null;
+    const chapterPagination = rawPag && typeof rawPag === 'object'
+      ? {
+          ...rawPag,
+          pageUrlTemplate: this._sanitizeUrlTemplate(rawPag.pageUrlTemplate),
+          runtimeSuffixTemplate:
+            typeof rawPag.runtimeSuffixTemplate === 'string' &&
+            !CONTROL_CHAR_RE.test(rawPag.runtimeSuffixTemplate) &&
+            !/\s/.test(rawPag.runtimeSuffixTemplate)
+              ? rawPag.runtimeSuffixTemplate
+              : null,
+        }
+      : null;
     const embeddedChapterConfig = detected.embeddedChapterConfig || null;
-    const chapterApi = detected.chapterApi || null;
-    const imageContainerSelector = detected.imageContainerSelector || null;
-    const imageSelector = detected.imageSelector || 'img';
+    const rawChapApi = detected.chapterApi || null;
+    const safeChapApiTpl = rawChapApi ? this._sanitizeUrlTemplate(rawChapApi.urlTemplate) : null;
+    const chapterApi = rawChapApi && safeChapApiTpl ? { ...rawChapApi, urlTemplate: safeChapApiTpl } : null;
+    if (chapterStrategy === 'api-json' && !chapterApi) {
+      chapterStrategy = 'html';
+    }
+    const imageContainerSelector = asSelector(detected.imageContainerSelector, null);
+    const imageSelector = asSelector(detected.imageSelector, 'img');
     const usesTsReader = Boolean(detected.usesTsReader);
-    const imageStrategy = detected.imageStrategy || (usesTsReader ? 'ts-reader' : 'html');
+    let imageStrategy = asSelector(detected.imageStrategy, usesTsReader ? 'ts-reader' : 'html');
     const embeddedImageConfig = detected.embeddedImageConfig || null;
-    const imageApi = detected.imageApi || null;
-    const latestUpdates = includeLatestUpdates !== false && detected.latestUpdates?.detected
-      ? detected.latestUpdates
+    const rawImgApi = detected.imageApi || null;
+    const safeImgApiTpl = rawImgApi ? this._sanitizeUrlTemplate(rawImgApi.urlTemplate) : null;
+    const imageApi = rawImgApi && safeImgApiTpl ? { ...rawImgApi, urlTemplate: safeImgApiTpl } : null;
+    if (imageStrategy === 'api-json' && !imageApi) {
+      imageStrategy = usesTsReader ? 'ts-reader' : 'html';
+    }
+    const latestUpdates = includeLatestUpdates && detected.latestUpdates?.detected
+      ? {
+          ...detected.latestUpdates,
+          pageUrlTemplate:
+            this._sanitizeUrlTemplate(detected.latestUpdates.pageUrlTemplate) || '{baseUrl}/?page={page}',
+        }
       : null;
 
     const domainsStr = domains.map((d) => `    '${this._escapeString(d)}'`).join(',\n');
-    const rawBaseUrl = /^https:\/\//i.test(baseUrl) ? baseUrl : baseUrl.replace(/^http:\/\//i, 'https://');
-    const safeBaseUrl = this._escapeString(rawBaseUrl.replace(/\/+$/, ''));
-    const commentName = this._escapeComment(siteInfo.name);
-    const commentBaseUrl = this._escapeComment(rawBaseUrl.replace(/\/+$/, ''));
+    const cleanBaseUrl = normalizedBaseUrl.replace(/\/+$/, '');
+    const safeBaseUrl = this._escapeString(cleanBaseUrl);
+    const commentName = this._escapeComment(rawName);
+    const commentBaseUrl = this._escapeComment(cleanBaseUrl);
 
     const fetchMangaFn = this._buildFetchManga({
       titleSelector,
@@ -297,7 +379,7 @@ plugin;
           if (!pTitle || plugin._isNavShortcut(pTitle)) continue;
           var pFull = utils.resolveUrl(nextPageUrl, pHref);
           if (!pFull || (pFull.indexOf('http://') !== 0 && pFull.indexOf('https://') !== 0)) continue;
-          if (seenUrls[pFull]) continue;
+          if (Object.prototype.hasOwnProperty.call(seenUrls, pFull)) continue;
           seenUrls[pFull] = true;
           chapters.push({ title: pTitle, url: pFull });
           addedInPage++;
@@ -333,7 +415,7 @@ plugin;
             if (!aTitle || plugin._isNavShortcut(aTitle)) continue;
             var aFull = utils.resolveUrl(url, aHref);
             if (!aFull || (aFull.indexOf('http://') !== 0 && aFull.indexOf('https://') !== 0)) continue;
-            if (seenUrls[aFull]) continue;
+            if (Object.prototype.hasOwnProperty.call(seenUrls, aFull)) continue;
             seenUrls[aFull] = true;
             chapters.push({ title: aTitle, url: aFull });
           }
@@ -370,7 +452,7 @@ plugin;
               }
               if (!rawChUrl || rawChUrl.charAt(0) === '#' || rawChUrl.toLowerCase().indexOf('javascript:') === 0) continue;
               var fullChUrl = utils.resolveUrl(url, rawChUrl);
-              if (!fullChUrl || (fullChUrl.indexOf('http://') !== 0 && fullChUrl.indexOf('https://') !== 0) || seenUrls[fullChUrl]) continue;
+              if (!fullChUrl || (fullChUrl.indexOf('http://') !== 0 && fullChUrl.indexOf('https://') !== 0) || Object.prototype.hasOwnProperty.call(seenUrls, fullChUrl)) continue;
               var chTitleVal = '${titleFieldEsc}' && item['${titleFieldEsc}'] != null ? String(item['${titleFieldEsc}']).replace(/\\s+/g, ' ').trim() : '';
               if (!chTitleVal && '${numberFieldEsc}' && item['${numberFieldEsc}'] != null) {
                 chTitleVal = 'Chapter ' + item['${numberFieldEsc}'];
@@ -401,7 +483,9 @@ plugin;
       const apiTplEsc = this._escapeString(chapterApi.urlTemplate);
       const maxApiPages = chapterApi.paginated ? 50 : 1;
       const rawOffsetStep = Number(chapterApi.offsetStep);
-      const offsetStep = Number.isFinite(rawOffsetStep) && rawOffsetStep > 0 ? Math.floor(rawOffsetStep) : 50;
+      const offsetStep = Number.isFinite(rawOffsetStep) && rawOffsetStep > 0
+        ? Math.min(500, Math.floor(rawOffsetStep))
+        : 50;
       const totalPagesPathEsc = this._escapeString(chapterApi.totalPagesPath || '');
       chapterExtractionBlock = `    var apiTokens = plugin._extractUrlTokens(url);
     var maxApiPages = ${maxApiPages};
@@ -444,7 +528,7 @@ plugin;
 
       var fullUrl = utils.resolveUrl(url, href);
       if (!fullUrl || (fullUrl.indexOf('http://') !== 0 && fullUrl.indexOf('https://') !== 0)) continue;
-      if (seenUrls[fullUrl]) continue;
+      if (Object.prototype.hasOwnProperty.call(seenUrls, fullUrl)) continue;
       seenUrls[fullUrl] = true;
 
       chapters.push({ title: chTitle, url: fullUrl });
@@ -536,7 +620,7 @@ ${reverseBlock}
           : rawSrc;
         var resolvedImg = utils.resolveUrl(url, candidate);
         if (!resolvedImg || (resolvedImg.indexOf('http://') !== 0 && resolvedImg.indexOf('https://') !== 0)) continue;
-        if (!plugin._isChapterImage(resolvedImg) || seenUrls[resolvedImg]) continue;
+        if (!plugin._isChapterImage(resolvedImg) || Object.prototype.hasOwnProperty.call(seenUrls, resolvedImg)) continue;
         seenUrls[resolvedImg] = true;
         images.push(resolvedImg);
       }
@@ -611,7 +695,7 @@ ${buildJsonImagesMapper(embeddedImageConfig)}
       for (var t = 0; t < tsImgs.length; t++) {
         var resolvedTs = utils.resolveUrl(url, tsImgs[t]);
         if (!resolvedTs || (resolvedTs.indexOf('http://') !== 0 && resolvedTs.indexOf('https://') !== 0)) continue;
-        if (!plugin._isChapterImage(resolvedTs) || seenUrls[resolvedTs]) continue;
+        if (!plugin._isChapterImage(resolvedTs) || Object.prototype.hasOwnProperty.call(seenUrls, resolvedTs)) continue;
         seenUrls[resolvedTs] = true;
         images.push(resolvedTs);
       }
@@ -649,7 +733,7 @@ ${buildJsonImagesMapper(embeddedImageConfig)}
       var fullUrl = utils.resolveUrl(url, src);
       if (!fullUrl || (fullUrl.indexOf('http://') !== 0 && fullUrl.indexOf('https://') !== 0)) continue;
       if (!plugin._isChapterImage(fullUrl)) continue;
-      if (seenUrls[fullUrl]) continue;
+      if (Object.prototype.hasOwnProperty.call(seenUrls, fullUrl)) continue;
       seenUrls[fullUrl] = true;
 
       images.push(fullUrl);
@@ -705,7 +789,7 @@ ${buildJsonImagesMapper(embeddedImageConfig)}
       if (!href || href.charAt(0) === '#' || href.toLowerCase().indexOf('javascript:') === 0) continue;
 
       var mangaUrl = utils.resolveUrl(listUrl, href);
-      if (!mangaUrl || (mangaUrl.indexOf('http://') !== 0 && mangaUrl.indexOf('https://') !== 0) || seen[mangaUrl]) continue;
+      if (!mangaUrl || (mangaUrl.indexOf('http://') !== 0 && mangaUrl.indexOf('https://') !== 0) || Object.prototype.hasOwnProperty.call(seen, mangaUrl)) continue;
 
       var titleEl = card.querySelector('${titleSel}') || linkEl;
       var cleanTitleText = (titleEl.text() || '').replace(/\\s+/g, ' ').trim();
@@ -742,6 +826,47 @@ ${buildJsonImagesMapper(embeddedImageConfig)}
 
   // ── Sanitizers ──
 
+  _sanitizeDomain(raw) {
+    if (typeof raw !== 'string' || CONTROL_CHAR_RE.test(raw)) return null;
+    const trimmed = raw.trim().toLowerCase().replace(/\.+$/, '');
+    if (!trimmed || trimmed.length > 253) return null;
+    if (!SAFE_DOMAIN_RE.test(trimmed) || _isPrivateOrUnsafeHost(trimmed)) return null;
+    return trimmed;
+  }
+
+  _sanitizeBaseUrl(raw) {
+    if (typeof raw !== 'string' || CONTROL_CHAR_RE.test(raw)) return null;
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+      if (parsed.username || parsed.password) return null;
+      if (!parsed.hostname || _isPrivateOrUnsafeHost(parsed.hostname)) return null;
+      return parsed.protocol === 'https:' ? trimmed : trimmed.replace(/^http:\/\//i, 'https://');
+    } catch {
+      return null;
+    }
+  }
+
+  _sanitizeUrlTemplate(raw) {
+    if (typeof raw !== 'string' || CONTROL_CHAR_RE.test(raw)) return null;
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    if (trimmed.startsWith('{baseUrl}')) {
+      return /\s/.test(trimmed) ? null : trimmed;
+    }
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+      if (parsed.username || parsed.password) return null;
+      if (!parsed.hostname || _isPrivateOrUnsafeHost(parsed.hostname)) return null;
+      return trimmed;
+    } catch {
+      return null;
+    }
+  }
+
   _sanitizeId(id) {
     return (
       String(id || 'unknown')
@@ -755,12 +880,16 @@ ${buildJsonImagesMapper(embeddedImageConfig)}
   _escapeString(str) {
     return String(str || '')
       .replace(/\\/g, '\\\\')
+      .replace(/\0/g, '\\0')
       .replace(/'/g, "\\'")
       .replace(/\r/g, '\\r')
       .replace(/\n/g, '\\n')
       .replace(/\t/g, '\\t')
       .replace(/\u2028/g, '\\u2028')
-      .replace(/\u2029/g, '\\u2029');
+      .replace(/\u2029/g, '\\u2029')
+      .replace(/[\x01-\x08\x0b\x0c\x0e-\x1f\x7f]/g, (ch) =>
+        `\\x${ch.charCodeAt(0).toString(16).padStart(2, '0')}`
+      );
   }
 
   _escapeSelector(sel) {
@@ -769,8 +898,8 @@ ${buildJsonImagesMapper(embeddedImageConfig)}
 
   _escapeComment(str) {
     return String(str || '')
-      .replace(/\*\//g, '* /')
-      .replace(/[\r\n\u2028\u2029]/g, ' ');
+      .replace(/[\x00-\x1f\x7f\u2028\u2029]/g, ' ')
+      .replace(/\*\//g, '* /');
   }
 }
 

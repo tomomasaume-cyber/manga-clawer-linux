@@ -4,6 +4,15 @@ const fs = require('fs');
 const path = require('path');
 const { pathToFileURL } = require('url');
 
+const MAX_PDF_BYTES = 250 * 1024 * 1024;
+const MAX_TEXT_ITEMS_PER_PAGE = 50_000;
+const MAX_PAGE_HTML_CHARS = 2 * 1024 * 1024;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+
+function hasControlChars(val) {
+  return typeof val === 'string' && CONTROL_CHAR_RE.test(val);
+}
+
 /**
  * Import pdfjs-dist with the worker pointed at the bundled worker file.
  * In Electron's main process (Node.js) there is no DOM Worker, but pdfjs v5
@@ -59,22 +68,33 @@ async function openPdfDoc(pdfjsLib, resolved, baseName) {
  * @returns {Promise<{ ok: boolean, title?: string, pageCount?: number, coverDataUrl?: string|null, error?: string }>}
  */
 async function loadTextPdfFromFilePath(absolutePath) {
-  const resolved = path.resolve(String(absolutePath || '').trim());
+  if (typeof absolutePath !== 'string' || hasControlChars(absolutePath) || !absolutePath.trim()) {
+    return { ok: false, error: 'PDF path is empty.' };
+  }
+  const rawPath = absolutePath.trim();
+  const resolved = path.resolve(rawPath);
   const baseName = path.basename(resolved);
 
   let st;
   try {
-    st = fs.statSync(resolved);
+    st = fs.lstatSync(resolved);
   } catch {
     return { ok: false, error: `${baseName}: File not found.` };
+  }
+  if (st.isSymbolicLink()) {
+    return { ok: false, error: `${baseName}: Refusing symlink file.` };
   }
   if (!st.isFile()) {
     return { ok: false, error: `${baseName}: Not a file.` };
   }
+  if (st.size > MAX_PDF_BYTES) {
+    return { ok: false, error: `${baseName}: PDF exceeds maximum allowed size.` };
+  }
 
+  let pdfDoc = null;
   try {
     const pdfjsLib = await getPdfjsLib();
-    const pdfDoc = await openPdfDoc(pdfjsLib, resolved, baseName);
+    pdfDoc = await openPdfDoc(pdfjsLib, resolved, baseName);
     const pageCount = pdfDoc.numPages;
 
     let title = path.basename(resolved, path.extname(resolved));
@@ -82,16 +102,25 @@ async function loadTextPdfFromFilePath(absolutePath) {
       const metadata = await pdfDoc.getMetadata();
       const infoTitle = metadata?.info?.Title;
       if (infoTitle && String(infoTitle).trim()) {
-        title = String(infoTitle).trim();
+        const cleanedTitle = String(infoTitle)
+          .replace(/[\u0000-\u001f\u007f]/g, '')
+          .trim()
+          .slice(0, 256);
+        if (cleanedTitle) {
+          title = cleanedTitle;
+        }
       }
     } catch {
       // Metadata is optional — use filename as fallback
     }
 
-    await pdfDoc.destroy();
     return { ok: true, title, pageCount, coverDataUrl: null };
   } catch (e) {
     return { ok: false, error: e?.message || String(e) };
+  } finally {
+    if (pdfDoc) {
+      try { await pdfDoc.destroy(); } catch { /* ignore */ }
+    }
   }
 }
 
@@ -103,36 +132,52 @@ async function loadTextPdfFromFilePath(absolutePath) {
  * @returns {Promise<{ ok: boolean, html?: string, error?: string }>}
  */
 async function readPdfPage(absolutePath, pageIndex) {
-  const resolved = path.resolve(String(absolutePath || '').trim());
+  if (typeof absolutePath !== 'string' || hasControlChars(absolutePath) || !absolutePath.trim()) {
+    return { ok: false, error: 'PDF path is empty.' };
+  }
+  if (!Number.isInteger(pageIndex) || pageIndex < 0) {
+    return { ok: false, error: 'Page index out of range.' };
+  }
+  const rawPath = absolutePath.trim();
+  const resolved = path.resolve(rawPath);
   const baseName = path.basename(resolved);
 
   let st;
   try {
-    st = fs.statSync(resolved);
+    st = fs.lstatSync(resolved);
   } catch {
     return { ok: false, error: `${baseName}: File not found.` };
+  }
+  if (st.isSymbolicLink()) {
+    return { ok: false, error: `${baseName}: Refusing symlink file.` };
   }
   if (!st.isFile()) {
     return { ok: false, error: `${baseName}: Not a file.` };
   }
+  if (st.size > MAX_PDF_BYTES) {
+    return { ok: false, error: `${baseName}: PDF exceeds maximum allowed size.` };
+  }
 
+  let pdfDoc = null;
   try {
     const pdfjsLib = await getPdfjsLib();
-    const pdfDoc = await openPdfDoc(pdfjsLib, resolved, baseName);
+    pdfDoc = await openPdfDoc(pdfjsLib, resolved, baseName);
     const pageCount = pdfDoc.numPages;
 
-    if (pageIndex < 0 || pageIndex >= pageCount) {
-      await pdfDoc.destroy();
+    if (pageIndex >= pageCount) {
       return { ok: false, error: 'Page index out of range.' };
     }
 
     const page = await pdfDoc.getPage(pageIndex + 1); // pdfjs is 1-based
     const textContent = await page.getTextContent();
-    await pdfDoc.destroy();
 
     return { ok: true, html: buildHtmlFromTextItems(textContent.items) };
   } catch (e) {
     return { ok: false, error: e?.message || String(e) };
+  } finally {
+    if (pdfDoc) {
+      try { await pdfDoc.destroy(); } catch { /* ignore */ }
+    }
   }
 }
 
@@ -140,15 +185,19 @@ async function readPdfPage(absolutePath, pageIndex) {
  * Convert pdfjs text items into HTML paragraphs.
  */
 function buildHtmlFromTextItems(items) {
-  if (!items || items.length === 0) return '<p></p>';
+  if (!Array.isArray(items) || items.length === 0) return '<p></p>';
 
-  const textItems = items.filter(item => item.str && item.str.trim() !== '');
+  const bounded = items.length > MAX_TEXT_ITEMS_PER_PAGE
+    ? items.slice(0, MAX_TEXT_ITEMS_PER_PAGE)
+    : items;
+  const textItems = bounded.filter((item) => item && typeof item.str === 'string' && item.str.trim() !== '');
   if (textItems.length === 0) return '<p></p>';
 
   const paragraphs = [];
   let currentParagraph = [];
   let prevY = null;
   let prevFontSize = null;
+  let totalChars = 0;
 
   for (const item of textItems) {
     const y = item.transform ? item.transform[5] : 0;
@@ -164,7 +213,11 @@ function buildHtmlFromTextItems(items) {
       }
     }
 
-    currentParagraph.push(item.str);
+    const remaining = MAX_PAGE_HTML_CHARS - totalChars;
+    if (remaining <= 0) break;
+    const chunkStr = item.str.length > remaining ? item.str.slice(0, remaining) : item.str;
+    currentParagraph.push(chunkStr);
+    totalChars += chunkStr.length + 1;
     prevY = y;
     prevFontSize = fontSize;
   }
@@ -175,7 +228,7 @@ function buildHtmlFromTextItems(items) {
 
   if (paragraphs.length === 0) return '<p></p>';
 
-  return paragraphs.map(p => `<p>${escapeHtml(p)}</p>`).join('\n');
+  return paragraphs.map((p) => `<p>${escapeHtml(p)}</p>`).join('\n');
 }
 
 function escapeHtml(str) {
@@ -183,7 +236,16 @@ function escapeHtml(str) {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
-module.exports = { loadTextPdfFromFilePath, readPdfPage };
+module.exports = {
+  loadTextPdfFromFilePath,
+  readPdfPage,
+  buildHtmlFromTextItems,
+  escapeHtml,
+  MAX_PDF_BYTES,
+  MAX_TEXT_ITEMS_PER_PAGE,
+  MAX_PAGE_HTML_CHARS,
+};

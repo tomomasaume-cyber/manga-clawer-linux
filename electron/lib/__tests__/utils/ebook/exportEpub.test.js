@@ -33,7 +33,7 @@ describe('estimateEpubPartBytes', () => {
 });
 
 describe('writeFixedLayoutEpub', () => {
-  test('writes a Kindle-safe reflowable EPUB (no fixed-layout / pre-paginated)', async () => {
+  test('writes a KCC-compatible fixed-layout EPUB 3 package with viewport dimensions', async () => {
     const dir = tmpDir();
     const img = path.join(dir, 'page.png');
     writeTinyPng(img);
@@ -55,9 +55,9 @@ describe('writeFixedLayoutEpub', () => {
     expect(fs.existsSync(path.join(extractDir, 'OEBPS', 'content.opf'))).toBe(true);
     const opf = fs.readFileSync(path.join(extractDir, 'OEBPS', 'content.opf'), 'utf8');
     expect(opf).toContain('Test Manga');
-    // Send to Kindle rejects fixed-layout EPUBs with E999 — must stay reflowable.
-    expect(opf).not.toContain('pre-paginated');
-    expect(opf).not.toContain('rendition:layout');
+    expect(opf).toContain('<meta property="rendition:layout">pre-paginated</meta>');
+    expect(opf).toContain('<meta name="fixed-layout" content="true"/>');
+    expect(opf).toContain('<meta name="book-type" content="comic"/>');
     expect(opf).toContain('<dc:language>en</dc:language>');
     expect(opf).toContain('<guide>');
     expect(opf).toContain('<reference type="text" title="Start" href="pages/page_0001.xhtml"/>');
@@ -67,7 +67,7 @@ describe('writeFixedLayoutEpub', () => {
     expect(nav).toContain('epub:type="landmarks"');
     expect(nav).toContain('epub:type="bodymatter" href="pages/page_0001.xhtml"');
     const page = fs.readFileSync(path.join(extractDir, 'OEBPS', 'pages', 'page_0001.xhtml'), 'utf8');
-    expect(page).toContain('max-width: 100%');
+    expect(page).toContain('name="viewport" content="width=1, height=1"');
     expect(page).not.toContain('object-fit');
   });
 

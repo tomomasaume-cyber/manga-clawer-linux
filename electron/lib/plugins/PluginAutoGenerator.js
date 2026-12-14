@@ -6,6 +6,8 @@
  * to auto-generate and live-test JS plugins.
  */
 
+'use strict';
+
 const cheerio = require('cheerio');
 const logger = require('../shared/logger');
 const {
@@ -38,7 +40,30 @@ const {
 } = require('./spaJsonAnalyzer');
 const { sniffPageWithBrowser } = require('./spaBrowserSniffer');
 
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const MAX_ANALYZE_HTML_CHARS = 5 * 1024 * 1024;
+const MAX_DETECTED_CHAPTERS = 5000;
+const MAX_DETECTED_IMAGES = 1000;
+const MAX_EXTRACTED_DOMAINS = 20;
+
 class PluginAutoGenerator {
+  _safeHeaderValue(val) {
+    if (typeof val !== 'string') return null;
+    if (CONTROL_CHAR_RE.test(val)) return null;
+    const trimmed = val.trim();
+    return trimmed && trimmed.length <= 4096 ? trimmed : null;
+  }
+
+  _isSafePublicUrl(raw) {
+    if (typeof raw !== 'string' || !raw || CONTROL_CHAR_RE.test(raw)) return false;
+    return validatePublicHttpUrl(raw.trim()).ok;
+  }
+
+  _truncateHtml(html) {
+    const str = String(html || '');
+    return str.length > MAX_ANALYZE_HTML_CHARS ? str.slice(0, MAX_ANALYZE_HTML_CHARS) : str;
+  }
+
   _emitProgress(options, payload) {
     if (typeof options?.onProgress !== 'function') return;
     try {
@@ -59,29 +84,46 @@ class PluginAutoGenerator {
     if (!urlCheck.ok) {
       return { ok: false, error: urlCheck.error, usedChromiumFallback: false };
     }
+    const safeReferer = this._isSafePublicUrl(options.referer)
+      ? this._safeHeaderValue(options.referer)
+      : `${urlCheck.parsed.origin}/`;
+    const safeCookie = this._safeHeaderValue(options.cookie);
     const fetcher = typeof options.fetchHtmlImpl === 'function' ? options.fetchHtmlImpl : fetchHtml;
     const baseOpts = {
       method: options.method || 'GET',
-      ...(options.referer ? { referer: options.referer } : {}),
-      ...(options.cookie ? { cookie: options.cookie } : {}),
+      ...(safeReferer ? { referer: safeReferer } : {}),
+      ...(safeCookie ? { cookie: safeCookie } : {}),
       ...(options.body != null ? { body: options.body } : {}),
       ...(options.headers ? { headers: options.headers } : {}),
     };
 
+    const validateResult = (res, usedChromiumFallback) => {
+      const candidateFinal = res.finalUrl || url;
+      const finalCheck = validatePublicHttpUrl(candidateFinal);
+      if (!finalCheck.ok) {
+        return {
+          ok: false,
+          error: finalCheck.error || 'Redirect đến URL không hợp lệ hoặc nội bộ.',
+          usedChromiumFallback,
+        };
+      }
+      return {
+        ok: true,
+        html: this._truncateHtml(res.html),
+        finalUrl: candidateFinal,
+        usedChromiumFallback,
+      };
+    };
+
     const firstRes = await fetcher(url, { ...baseOpts, preferChromiumNet: false });
     if (firstRes?.ok && !isLikelyCloudflareOrBlocked('', firstRes.html)) {
-      return { ok: true, html: String(firstRes.html || ''), finalUrl: firstRes.finalUrl || url, usedChromiumFallback: false };
+      return validateResult(firstRes, false);
     }
 
     if (isLikelyCloudflareOrBlocked(firstRes?.error, firstRes?.html)) {
       const retryRes = await fetcher(url, { ...baseOpts, preferChromiumNet: true });
       if (retryRes?.ok && !isLikelyCloudflareOrBlocked('', retryRes.html)) {
-        return {
-          ok: true,
-          html: String(retryRes.html || ''),
-          finalUrl: retryRes.finalUrl || url,
-          usedChromiumFallback: true,
-        };
+        return validateResult(retryRes, true);
       }
       return {
         ok: false,
@@ -300,7 +342,7 @@ class PluginAutoGenerator {
         if (sniffRes?.ok) {
           browserSnifferUsed = true;
           if (sniffRes.renderedHtml) {
-            const $rendered = cheerio.load(sniffRes.renderedHtml);
+            const $rendered = cheerio.load(this._truncateHtml(sniffRes.renderedHtml));
             if (!titleInfo.title) titleInfo = this._detectTitle($rendered, tpl);
             if (!coverInfo.coverUrl) coverInfo = this._detectCover($rendered, url, tpl);
             if (!authorInfo.author) authorInfo = this._detectAuthor($rendered, tpl);
@@ -310,6 +352,7 @@ class PluginAutoGenerator {
 
           const matchedApis = [];
           for (const apiRes of sniffRes.apiResponses || []) {
+            if (!this._isSafePublicUrl(apiRes?.url)) continue;
             const jsonMatch = findChapterArrayInJson(apiRes.json, url, sniffRes.renderedLinks || []);
             if (jsonMatch && jsonMatch.chapters.length > 0) {
               matchedApis.push({ apiRes, jsonMatch });
@@ -324,36 +367,39 @@ class PluginAutoGenerator {
               url,
               second ? second.apiRes.url : null,
             );
-            const combined = [];
-            const seenUrl = new Set();
-            for (const entry of matchedApis) {
-              for (const ch of entry.jsonMatch.chapters) {
-                if (seenUrl.has(ch.url)) continue;
-                seenUrl.add(ch.url);
-                combined.push(ch);
+            if (apiTpl && apiTpl.urlTemplate) {
+              const combined = [];
+              const seenUrl = new Set();
+              for (const entry of matchedApis) {
+                for (const ch of entry.jsonMatch.chapters) {
+                  if (combined.length >= MAX_DETECTED_CHAPTERS) break;
+                  if (seenUrl.has(ch.url)) continue;
+                  seenUrl.add(ch.url);
+                  combined.push(ch);
+                }
               }
-            }
-            chapterStrategy = 'api-json';
-            chapterDetection = { selector: null, chapters: combined };
-            chapterApi = {
-              ...apiTpl,
-              paginated: Boolean(apiTpl.paginated || first.jsonMatch.totalPages > 1),
-              arrayPath: first.jsonMatch.arrayPath,
-              titleField: first.jsonMatch.titleField,
-              numberField: first.jsonMatch.numberField,
-              urlField: first.jsonMatch.urlField,
-              slugField: first.jsonMatch.slugField,
-              idField: first.jsonMatch.idField,
-              chapterUrlTemplate: first.jsonMatch.chapterUrlTemplate,
-              totalPagesPath: first.jsonMatch.totalPagesPath,
-              totalPages: first.jsonMatch.totalPages,
-              nextPagePath: first.jsonMatch.nextPagePath,
-            };
-            try {
-              const apiHost = new URL(first.apiRes.url).hostname;
-              if (apiHost) extraApiHosts.push(apiHost);
-            } catch {
-              /* ignore */
+              chapterStrategy = 'api-json';
+              chapterDetection = { selector: null, chapters: combined };
+              chapterApi = {
+                ...apiTpl,
+                paginated: Boolean(apiTpl.paginated || first.jsonMatch.totalPages > 1),
+                arrayPath: first.jsonMatch.arrayPath,
+                titleField: first.jsonMatch.titleField,
+                numberField: first.jsonMatch.numberField,
+                urlField: first.jsonMatch.urlField,
+                slugField: first.jsonMatch.slugField,
+                idField: first.jsonMatch.idField,
+                chapterUrlTemplate: first.jsonMatch.chapterUrlTemplate,
+                totalPagesPath: first.jsonMatch.totalPagesPath,
+                totalPages: first.jsonMatch.totalPages,
+                nextPagePath: first.jsonMatch.nextPagePath,
+              };
+              try {
+                const apiHost = new URL(first.apiRes.url).hostname;
+                if (apiHost) extraApiHosts.push(apiHost);
+              } catch {
+                /* ignore */
+              }
             }
           } else if (sniffRes.renderedHtml) {
             const renderedChapters = this._detectChapters($, url, tpl);
@@ -499,8 +545,12 @@ class PluginAutoGenerator {
       meta: { subStage: 'fetch' },
     });
 
+    const safeRefererBase = this._isSafePublicUrl(baseUrl)
+      ? baseUrl.trim()
+      : `${chCheck.parsed.origin}/`;
+
     const fetched = await this._fetchPageHtml(chapterUrl, {
-      referer: baseUrl || chapterUrl,
+      referer: safeRefererBase,
       cookie: options.cookie,
       fetchHtmlImpl: options.fetchHtmlImpl,
     });
@@ -595,9 +645,11 @@ class PluginAutoGenerator {
         if (sniffRes?.ok) {
           browserSnifferUsed = true;
           for (const apiRes of sniffRes.apiResponses || []) {
+            if (!this._isSafePublicUrl(apiRes?.url)) continue;
             const imgMatch = findImageArrayInJson(apiRes.json, chapterUrl);
             if (imgMatch && imgMatch.images.length >= 2) {
               const apiTpl = inferChapterApiUrlTemplate(apiRes.url, chapterUrl);
+              if (!apiTpl || !apiTpl.urlTemplate) continue;
               imageStrategy = 'api-json';
               imageApi = {
                 ...apiTpl,
@@ -621,7 +673,7 @@ class PluginAutoGenerator {
           }
 
           if (imageDetection.images.length < 2 && sniffRes.renderedHtml) {
-            const $rendered = cheerio.load(sniffRes.renderedHtml);
+            const $rendered = cheerio.load(this._truncateHtml(sniffRes.renderedHtml));
             const domRes = this._detectChapterImages($rendered, chapterUrl, tpl);
             if (domRes.images.length >= 2) {
               imageDetection = domRes;
@@ -635,6 +687,7 @@ class PluginAutoGenerator {
     }
 
     for (const imgUrl of imageDetection.images) {
+      if (!this._isSafePublicUrl(imgUrl)) continue;
       try {
         const h = new URL(imgUrl).hostname;
         if (h) extraDomains.push(h);
@@ -873,15 +926,18 @@ class PluginAutoGenerator {
     const chapters = [];
     const seen = new Set();
     $links.each((_, el) => {
+      if (chapters.length >= MAX_DETECTED_CHAPTERS) return false;
       const $el = $(el);
-      const href = ($el.attr('href') || '').trim();
-      if (!href || href.startsWith('#') || href.startsWith('javascript:')) return;
+      const rawHref = $el.attr('href') || '';
+      if (CONTROL_CHAR_RE.test(rawHref)) return;
+      const href = rawHref.trim();
+      if (!href || href.startsWith('#') || /^(?:javascript|data|vbscript):/i.test(href)) return;
       const text = $el.text().trim().replace(/\s+/g, ' ');
       if (!text || text.length >= 200) return;
       if (isNavShortcutChapter($el) || isNavShortcutChapter(text)) return;
 
       const fullUrl = resolveUrl(baseUrl, href);
-      if (!fullUrl || seen.has(fullUrl)) return;
+      if (!fullUrl || !/^https?:\/\//i.test(fullUrl) || seen.has(fullUrl)) return;
       seen.add(fullUrl);
       chapters.push({ title: text, url: fullUrl });
     });
@@ -911,15 +967,19 @@ class PluginAutoGenerator {
     const seen = new Set();
 
     $('a[href]').each((_, el) => {
+      if (allMatching.length >= MAX_DETECTED_CHAPTERS) return false;
       const $el = $(el);
-      const href = ($el.attr('href') || '').trim();
+      const rawHref = $el.attr('href') || '';
+      if (CONTROL_CHAR_RE.test(rawHref)) return;
+      const href = rawHref.trim();
+      if (!href || href.startsWith('#') || /^(?:javascript|data|vbscript):/i.test(href)) return;
       if (!chapterPatterns.some((p) => p.test(href))) return;
       const text = $el.text().trim().replace(/\s+/g, ' ');
       if (!text || text.length >= 200) return;
       if (isNavShortcutChapter($el) || isNavShortcutChapter(text)) return;
 
       const fullUrl = resolveUrl(baseUrl, href);
-      if (!fullUrl || seen.has(fullUrl)) return;
+      if (!fullUrl || !/^https?:\/\//i.test(fullUrl) || seen.has(fullUrl)) return;
       seen.add(fullUrl);
       allMatching.push({ title: text, url: fullUrl });
     });
@@ -952,10 +1012,11 @@ class PluginAutoGenerator {
       const images = [];
       const seen = new Set();
       $imgs.each((_, el) => {
+        if (images.length >= MAX_DETECTED_IMAGES) return false;
         const src = this._getImgSrc($(el));
-        if (!src || /^data:/i.test(src)) return;
+        if (!src || /^data:/i.test(src) || CONTROL_CHAR_RE.test(src)) return;
         const fullUrl = resolveUrl(chapterUrl, src);
-        if (!fullUrl || seen.has(fullUrl)) return;
+        if (!fullUrl || !/^https?:\/\//i.test(fullUrl) || seen.has(fullUrl)) return;
         if (!this._isLikelyChapterImage(fullUrl)) return;
         seen.add(fullUrl);
         images.push(fullUrl);
@@ -971,10 +1032,11 @@ class PluginAutoGenerator {
     const candidates = [];
     const seen = new Set();
     $('img').each((_, el) => {
+      if (candidates.length >= MAX_DETECTED_IMAGES) return false;
       const src = this._getImgSrc($(el));
-      if (!src || /^data:/i.test(src)) return;
+      if (!src || /^data:/i.test(src) || CONTROL_CHAR_RE.test(src)) return;
       const fullUrl = resolveUrl(chapterUrl, src);
-      if (!fullUrl || seen.has(fullUrl)) return;
+      if (!fullUrl || !/^https?:\/\//i.test(fullUrl) || seen.has(fullUrl)) return;
       if (!this._isLikelyChapterImage(fullUrl)) return;
       seen.add(fullUrl);
       candidates.push(fullUrl);
@@ -1012,8 +1074,11 @@ class PluginAutoGenerator {
   }
 
   _extractDomains($, hostname, coverUrl) {
-    const domains = new Set([hostname]);
-    if (coverUrl) {
+    const domains = new Set();
+    if (this._isSafePublicUrl(`https://${hostname}/`)) {
+      domains.add(hostname);
+    }
+    if (coverUrl && this._isSafePublicUrl(coverUrl)) {
       try {
         const h = new URL(coverUrl).hostname;
         if (h) domains.add(h);
@@ -1022,17 +1087,19 @@ class PluginAutoGenerator {
       }
     }
     $('img').each((_, el) => {
+      if (domains.size >= MAX_EXTRACTED_DOMAINS) return false;
       const src = this._getImgSrc($(el));
-      if (!src) return;
+      if (!src || CONTROL_CHAR_RE.test(src)) return;
       try {
         const resolved = resolveUrl(`https://${hostname}/`, src);
+        if (!resolved || !this._isSafePublicUrl(resolved)) return;
         const h = new URL(resolved).hostname;
         if (h && h !== hostname) domains.add(h);
       } catch {
         /* ignore */
       }
     });
-    return [...domains].slice(0, 10);
+    return [...domains].slice(0, MAX_EXTRACTED_DOMAINS);
   }
 
   _deriveSiteName(hostname) {

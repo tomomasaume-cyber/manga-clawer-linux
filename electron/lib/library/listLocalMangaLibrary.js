@@ -1,3 +1,5 @@
+'use strict';
+
 const fs = require('fs');
 const path = require('path');
 const { countCompletedChaptersAtPath } = require('./localChapterCount');
@@ -6,23 +8,37 @@ const { IMAGE_EXT } = require('./listChapterImageFiles');
 const { defaultLibraryScanCache } = require('./libraryScanCache');
 
 const COVER_RE = /^(cover|poster|folder|thumb|thumbnail|front)\.(jpe?g|png|webp|avif|gif|bmp)$/i;
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+const MAX_DB_BYTES = 10 * 1024 * 1024;
+const MAX_MANGA_ITEMS = 10_000;
+
+function isSymlinkSync(targetPath) {
+  try {
+    return fs.lstatSync(targetPath).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
 
 function findLocalCoverFast(mangaDir, entries) {
   if (Array.isArray(entries)) {
     for (const ent of entries) {
+      if (typeof ent.isSymbolicLink === 'function' && ent.isSymbolicLink()) continue;
       if (ent.isDirectory && ent.isDirectory()) continue;
       const n = typeof ent === 'string' ? ent : ent.name;
       if (typeof n !== 'string' || n.startsWith('.') || n.startsWith('._')) continue;
       if (COVER_RE.test(n)) {
         const fp = path.join(mangaDir, n);
         try {
-          if (fs.statSync(fp).size > 0) return path.resolve(fp);
+          const st = fs.lstatSync(fp);
+          if (!st.isSymbolicLink() && st.isFile() && st.size > 0) return path.resolve(fp);
         } catch {
           /* */
         }
       }
     }
     for (const ent of entries) {
+      if (typeof ent.isSymbolicLink === 'function' && ent.isSymbolicLink()) continue;
       if (ent.isDirectory && ent.isDirectory()) continue;
       const n = typeof ent === 'string' ? ent : ent.name;
       if (typeof n !== 'string' || n.startsWith('.') || n.startsWith('._')) continue;
@@ -30,7 +46,8 @@ function findLocalCoverFast(mangaDir, entries) {
       if (IMAGE_EXT.has(ext)) {
         const fp = path.join(mangaDir, n);
         try {
-          if (fs.statSync(fp).size > 0) return path.resolve(fp);
+          const st = fs.lstatSync(fp);
+          if (!st.isSymbolicLink() && st.isFile() && st.size > 0) return path.resolve(fp);
         } catch {
           /* */
         }
@@ -42,20 +59,24 @@ function findLocalCoverFast(mangaDir, entries) {
 
 function parseDbFile(mangaDir) {
   const dbFile = path.join(mangaDir, 'download_db.json');
-  const hasDb = fs.existsSync(dbFile);
+  let hasDb = false;
   let mangaUrl = '';
   let siteId = '';
-  if (hasDb) {
-    try {
-      const raw = fs.readFileSync(dbFile, 'utf8');
-      const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed === 'object') {
-        mangaUrl = String(parsed.mangaUrl || '').trim();
-        siteId = String(parsed.connector || '').trim();
+  try {
+    const st = fs.lstatSync(dbFile);
+    if (!st.isSymbolicLink() && st.isFile()) {
+      hasDb = true;
+      if (st.size <= MAX_DB_BYTES) {
+        const raw = fs.readFileSync(dbFile, 'utf8');
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          mangaUrl = String(parsed.mangaUrl || '').trim();
+          siteId = String(parsed.connector || '').trim();
+        }
       }
-    } catch {
-      /* ignore corrupt db */
     }
+  } catch {
+    /* ignore missing or corrupt db */
   }
   return { hasDb, mangaUrl, siteId };
 }
@@ -77,7 +98,7 @@ function getComicArchivesInDir(dirPath) {
     const entries = fs.readdirSync(dirPath, { withFileTypes: true });
     const archives = [];
     for (const ent of entries) {
-      if (ent.isDirectory()) continue;
+      if (ent.isSymbolicLink() || !ent.isFile()) continue;
       const n = ent.name;
       if (n.startsWith('.') || n.startsWith('._')) continue;
       const ext = path.extname(n).toLowerCase();
@@ -96,7 +117,7 @@ async function getComicArchivesInDirAsync(dirPath) {
     const entries = await fs.promises.readdir(dirPath, { withFileTypes: true });
     const archives = [];
     for (const ent of entries) {
-      if (ent.isDirectory()) continue;
+      if (ent.isSymbolicLink() || !ent.isFile()) continue;
       const n = ent.name;
       if (n.startsWith('.') || n.startsWith('._')) continue;
       const ext = path.extname(n).toLowerCase();
@@ -110,13 +131,22 @@ async function getComicArchivesInDirAsync(dirPath) {
   }
 }
 
+function hasSafeRegularDbSync(dirPath) {
+  try {
+    const st = fs.lstatSync(path.join(dirPath, 'download_db.json'));
+    return !st.isSymbolicLink() && st.isFile();
+  } catch {
+    return false;
+  }
+}
+
 function hasChildManga(dirPath) {
   try {
     const entries = fs.readdirSync(dirPath, { withFileTypes: true });
     for (const ent of entries) {
-      if (!ent.isDirectory() || ent.name.startsWith('.') || ent.name.startsWith('._')) continue;
+      if (ent.isSymbolicLink() || !ent.isDirectory() || ent.name.startsWith('.') || ent.name.startsWith('._')) continue;
       const subPath = path.join(dirPath, ent.name);
-      if (fs.existsSync(path.join(subPath, 'download_db.json'))) return true;
+      if (hasSafeRegularDbSync(subPath)) return true;
 
       let innerEntries;
       try {
@@ -126,7 +156,8 @@ function hasChildManga(dirPath) {
       }
       const hasArchive = innerEntries.some(
         (ie) =>
-          !ie.isDirectory() &&
+          !ie.isSymbolicLink() &&
+          ie.isFile() &&
           !ie.name.startsWith('.') &&
           !ie.name.startsWith('._') &&
           COMIC_ARCHIVE_EXTS.has(path.extname(ie.name).toLowerCase())
@@ -134,7 +165,7 @@ function hasChildManga(dirPath) {
       if (hasArchive) return true;
 
       const hasInnerDirs = innerEntries.some(
-        (ie) => ie.isDirectory() && !ie.name.startsWith('.') && !ie.name.startsWith('._')
+        (ie) => !ie.isSymbolicLink() && ie.isDirectory() && !ie.name.startsWith('.') && !ie.name.startsWith('._')
       );
       if (hasInnerDirs) {
         const count = countCompletedChaptersAtPath(subPath);
@@ -151,9 +182,9 @@ async function hasChildMangaAsync(dirPath) {
   try {
     const entries = await fs.promises.readdir(dirPath, { withFileTypes: true });
     for (const ent of entries) {
-      if (!ent.isDirectory() || ent.name.startsWith('.') || ent.name.startsWith('._')) continue;
+      if (ent.isSymbolicLink() || !ent.isDirectory() || ent.name.startsWith('.') || ent.name.startsWith('._')) continue;
       const subPath = path.join(dirPath, ent.name);
-      if (fs.existsSync(path.join(subPath, 'download_db.json'))) return true;
+      if (hasSafeRegularDbSync(subPath)) return true;
 
       let innerEntries;
       try {
@@ -163,7 +194,8 @@ async function hasChildMangaAsync(dirPath) {
       }
       const hasArchive = innerEntries.some(
         (ie) =>
-          !ie.isDirectory() &&
+          !ie.isSymbolicLink() &&
+          ie.isFile() &&
           !ie.name.startsWith('.') &&
           !ie.name.startsWith('._') &&
           COMIC_ARCHIVE_EXTS.has(path.extname(ie.name).toLowerCase())
@@ -171,7 +203,7 @@ async function hasChildMangaAsync(dirPath) {
       if (hasArchive) return true;
 
       const hasInnerDirs = innerEntries.some(
-        (ie) => ie.isDirectory() && !ie.name.startsWith('.') && !ie.name.startsWith('._')
+        (ie) => !ie.isSymbolicLink() && ie.isDirectory() && !ie.name.startsWith('.') && !ie.name.startsWith('._')
       );
       if (hasInnerDirs) {
         const count = countCompletedChaptersAtPath(subPath);
@@ -196,8 +228,19 @@ async function hasChildMangaAsync(dirPath) {
  * @returns {Array<{ mangaTitle: string, chapterCount: number, hasDb: boolean, absolutePath: string, category?: string, archiveKind?: 'cbz'|'archive' }>}
  */
 function listLocalMangaUnderSaveDir(baseSaveDir, allowNested = true, maxDepth = 2, currentDepth = 0, options = {}) {
-  const base = path.resolve(String(baseSaveDir || '').trim());
-  if (!base || !fs.existsSync(base)) return [];
+  if (typeof baseSaveDir !== 'string' || CONTROL_CHAR_RE.test(baseSaveDir)) return [];
+  const trimmed = baseSaveDir.trim();
+  if (!trimmed) return [];
+  const base = path.resolve(trimmed);
+  let baseSt;
+  try {
+    baseSt = fs.lstatSync(base);
+  } catch {
+    return [];
+  }
+  if (baseSt.isSymbolicLink() || !baseSt.isDirectory()) return [];
+  const rawMaxDepth = Number(maxDepth);
+  const clampedMaxDepth = Number.isFinite(rawMaxDepth) ? Math.min(10, Math.max(0, Math.floor(rawMaxDepth))) : 2;
   let names;
   try {
     names = fs.readdirSync(base);
@@ -210,26 +253,29 @@ function listLocalMangaUnderSaveDir(baseSaveDir, allowNested = true, maxDepth = 
   const cache = options?.cache || defaultLibraryScanCache;
 
   for (const name of names) {
+    if (out.length >= MAX_MANGA_ITEMS) break;
     if (name.startsWith('.') || name.startsWith('._')) continue;
     const mangaDir = path.join(base, name);
     let st;
     try {
-      st = fs.statSync(mangaDir);
+      st = fs.lstatSync(mangaDir);
     } catch {
       continue;
     }
-    if (!st.isDirectory()) continue;
+    if (st.isSymbolicLink() || !st.isDirectory()) continue;
 
     const absPath = path.resolve(mangaDir);
     const dbFile = path.join(mangaDir, 'download_db.json');
-    const hasDb = fs.existsSync(dbFile);
+    let hasDb = false;
     let dbMtimeMs = null;
-    if (hasDb) {
-      try {
-        dbMtimeMs = fs.statSync(dbFile).mtimeMs;
-      } catch {
-        /* */
+    try {
+      const dbSt = fs.lstatSync(dbFile);
+      if (!dbSt.isSymbolicLink() && dbSt.isFile()) {
+        hasDb = true;
+        dbMtimeMs = dbSt.mtimeMs;
       }
+    } catch {
+      /* no db */
     }
 
     if (!force && cache) {
@@ -274,9 +320,10 @@ function listLocalMangaUnderSaveDir(baseSaveDir, allowNested = true, maxDepth = 
     }
 
     // Nếu thư mục này chứa các bộ truyện con bên trong -> nó là Category/Container, quét đệ quy tiếp
-    if (allowNested && currentDepth < maxDepth && hasChildManga(mangaDir)) {
-      const subManga = listLocalMangaUnderSaveDir(mangaDir, allowNested, maxDepth, currentDepth + 1, options);
+    if (allowNested && currentDepth < clampedMaxDepth && hasChildManga(mangaDir)) {
+      const subManga = listLocalMangaUnderSaveDir(mangaDir, allowNested, clampedMaxDepth, currentDepth + 1, options);
       for (const sm of subManga) {
+        if (out.length >= MAX_MANGA_ITEMS) break;
         if (!seen.has(sm.absolutePath)) {
           seen.add(sm.absolutePath);
           out.push({
@@ -365,8 +412,19 @@ function listLocalMangaUnderSaveDir(baseSaveDir, allowNested = true, maxDepth = 
  * @returns {Promise<Array<{ mangaTitle: string, chapterCount: number, hasDb: boolean, absolutePath: string, category?: string, archiveKind?: 'cbz'|'archive' }>>}
  */
 async function listLocalMangaUnderSaveDirAsync(baseSaveDir, allowNested = true, maxDepth = 2, currentDepth = 0, options = {}) {
-  const base = path.resolve(String(baseSaveDir || '').trim());
-  if (!base || !fs.existsSync(base)) return [];
+  if (typeof baseSaveDir !== 'string' || CONTROL_CHAR_RE.test(baseSaveDir)) return [];
+  const trimmed = baseSaveDir.trim();
+  if (!trimmed) return [];
+  const base = path.resolve(trimmed);
+  let baseSt;
+  try {
+    baseSt = await fs.promises.lstat(base);
+  } catch {
+    return [];
+  }
+  if (baseSt.isSymbolicLink() || !baseSt.isDirectory()) return [];
+  const rawMaxDepth = Number(maxDepth);
+  const clampedMaxDepth = Number.isFinite(rawMaxDepth) ? Math.min(10, Math.max(0, Math.floor(rawMaxDepth))) : 2;
   let names;
   try {
     names = await fs.promises.readdir(base);
@@ -383,23 +441,24 @@ async function listLocalMangaUnderSaveDirAsync(baseSaveDir, allowNested = true, 
       const mangaDir = path.join(base, name);
       let st;
       try {
-        st = await fs.promises.stat(mangaDir);
-        if (!st.isDirectory()) return null;
+        st = await fs.promises.lstat(mangaDir);
+        if (st.isSymbolicLink() || !st.isDirectory()) return null;
       } catch {
         return null;
       }
 
       const absPath = path.resolve(mangaDir);
       const dbFile = path.join(mangaDir, 'download_db.json');
-      const hasDb = fs.existsSync(dbFile);
+      let hasDb = false;
       let dbMtimeMs = null;
-      if (hasDb) {
-        try {
-          const dbSt = await fs.promises.stat(dbFile);
+      try {
+        const dbSt = await fs.promises.lstat(dbFile);
+        if (!dbSt.isSymbolicLink() && dbSt.isFile()) {
+          hasDb = true;
           dbMtimeMs = dbSt.mtimeMs;
-        } catch {
-          /* */
         }
+      } catch {
+        /* no db */
       }
 
       if (!force && cache) {
@@ -436,8 +495,8 @@ async function listLocalMangaUnderSaveDirAsync(baseSaveDir, allowNested = true, 
       }
 
       // Nếu thư mục này chứa các bộ truyện con bên trong -> nó là Category/Container, quét đệ quy tiếp
-      if (allowNested && currentDepth < maxDepth && (await hasChildMangaAsync(mangaDir))) {
-        const subManga = await listLocalMangaUnderSaveDirAsync(mangaDir, allowNested, maxDepth, currentDepth + 1, options);
+      if (allowNested && currentDepth < clampedMaxDepth && (await hasChildMangaAsync(mangaDir))) {
+        const subManga = await listLocalMangaUnderSaveDirAsync(mangaDir, allowNested, clampedMaxDepth, currentDepth + 1, options);
         return subManga.map((sm) => ({ ...sm, category: sm.category || name }));
       }
 
@@ -497,11 +556,13 @@ async function listLocalMangaUnderSaveDirAsync(baseSaveDir, allowNested = true, 
   for (const group of results) {
     if (!group) continue;
     for (const item of group) {
+      if (out.length >= MAX_MANGA_ITEMS) break;
       if (!seen.has(item.absolutePath)) {
         seen.add(item.absolutePath);
         out.push(item);
       }
     }
+    if (out.length >= MAX_MANGA_ITEMS) break;
   }
 
   if (currentDepth === 0 && cache) {
@@ -515,4 +576,9 @@ async function listLocalMangaUnderSaveDirAsync(baseSaveDir, allowNested = true, 
     : out;
 }
 
-module.exports = { listLocalMangaUnderSaveDir, listLocalMangaUnderSaveDirAsync };
+module.exports = {
+  listLocalMangaUnderSaveDir,
+  listLocalMangaUnderSaveDirAsync,
+  MAX_DB_BYTES,
+  MAX_MANGA_ITEMS,
+};

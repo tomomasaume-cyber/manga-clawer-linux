@@ -1,5 +1,5 @@
 const { describe, it, expect, beforeEach } = require('@jest/globals');
-const { BaseConnectorService } = require('./BaseConnectorService');
+const { BaseConnectorService } = require('../../platform/connectors/base/BaseConnectorService');
 
 // Mock concrete implementation for testing
 class TestConnectorService extends BaseConnectorService {

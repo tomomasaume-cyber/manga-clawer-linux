@@ -58,6 +58,7 @@ const kingOfShojo = require('./kingOfShojo');
 const batcave = require('./batcave');
 const fanfox = require('./fanfox');
 const truyenGg = require('./truyenGg');
+const tutien = require('./tutien');
 const baotangtruyen = require('./baotangtruyen');
 const nhattruyen = require('./nhattruyen');
 const asurascans = require('./asurascans');
@@ -66,6 +67,16 @@ const sangchanhteam = require('./sangchanhteam');
 const tcbscanmanga = require('./tcbscanmanga');
 const kingdomhoiquan = require('./kingdomhoiquan');
 const hoaphunglieunguyen = require('./hoaphunglieunguyen');
+const monfanvn = require('./monfanvn');
+const weebcentral = require('./weebcentral');
+const mangakatana = require('./mangakatana');
+const mgeko = require('./mgeko');
+const hivetoons = require('./hivetoons');
+const vortexscans = require('./vortexscans');
+const demonicscans = require('./demonicscans');
+const dynastyscans = require('./dynastyscans');
+const tonarinoyj = require('./tonarinoyj');
+const shonenjumpplus = require('./shonenjumpplus');
 
 // JS Plugin Manager
 const JsPluginManager = require('../../plugins/JsPluginManager');
@@ -129,6 +140,7 @@ const REGISTRY = {
   [batcave.id]: batcave,
   [fanfox.id]: fanfox,
   [truyenGg.id]: truyenGg,
+  [tutien.id]: tutien,
   [baotangtruyen.id]: baotangtruyen,
   [nhattruyen.id]: nhattruyen,
   [asurascans.id]: asurascans,
@@ -137,6 +149,16 @@ const REGISTRY = {
   [tcbscanmanga.id]: tcbscanmanga,
   [kingdomhoiquan.id]: kingdomhoiquan,
   [hoaphunglieunguyen.id]: hoaphunglieunguyen,
+  [monfanvn.id]: monfanvn,
+  [weebcentral.id]: weebcentral,
+  [mangakatana.id]: mangakatana,
+  [mgeko.id]: mgeko,
+  [hivetoons.id]: hivetoons,
+  [vortexscans.id]: vortexscans,
+  [demonicscans.id]: demonicscans,
+  [dynastyscans.id]: dynastyscans,
+  [tonarinoyj.id]: tonarinoyj,
+  [shonenjumpplus.id]: shonenjumpplus,
 };
 
 function get(siteId) {
@@ -276,6 +298,13 @@ const LATEST_UPDATES_SEARCH_SITE_IDS = new Set([
   'goctruyentranh',
   'truyentuoitho',
   'nettruyengg',
+  'monfanvn',
+  'weebcentral',
+  'mangakatana',
+  'mgeko',
+  'hivetoons',
+  'vortexscans',
+  'dynastyscans',
 ]);
 
 function connectorSupportsLatestUpdatesSearch(connector) {

@@ -1,6 +1,62 @@
+'use strict';
+
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { randomUUID } = require('crypto');
+
+const MAX_RENAME_OPS = 20_000;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const DARWIN_SYSTEM_SYMLINK_PARENTS = new Set(['/var', '/tmp', '/etc']);
+
+function hasControlChars(val) {
+  return typeof val === 'string' && CONTROL_CHAR_RE.test(val);
+}
+
+function hasDotDotSegment(filePath) {
+  return typeof filePath === 'string' && filePath.split(/[\\/]+/).includes('..');
+}
+
+function hasUnsafeParentDir(targetPath) {
+  let cur = path.dirname(path.resolve(targetPath));
+  while (true) {
+    if (!((process.platform === 'darwin' || os.type() === 'Darwin') && DARWIN_SYSTEM_SYMLINK_PARENTS.has(cur))) {
+      try {
+        const st = fs.lstatSync(cur);
+        if (st.isSymbolicLink() || !st.isDirectory()) return true;
+      } catch (err) {
+        if (!err || err.code !== 'ENOENT') return true;
+      }
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return false;
+}
+
+async function isSymlinkAsync(targetPath) {
+  try {
+    const st = await fs.promises.lstat(targetPath);
+    return st.isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+async function isUnsafePathOrParentAsync(targetPath) {
+  if (await isSymlinkAsync(targetPath)) return true;
+  if (hasUnsafeParentDir(targetPath)) return true;
+  const parentDir = path.dirname(targetPath);
+  if (await isSymlinkAsync(parentDir)) return true;
+  try {
+    const parentStat = await fs.promises.lstat(parentDir);
+    if (!parentStat.isDirectory()) return true;
+  } catch (err) {
+    if (!err || err.code !== 'ENOENT') return true;
+  }
+  return false;
+}
 
 let renameCancelled = false;
 
@@ -17,6 +73,7 @@ function isCancelled() {
 }
 
 function getPathDepth(abs_path) {
+  if (typeof abs_path !== 'string' || !abs_path) return 0;
   const normalized_path = path.normalize(abs_path);
   return normalized_path.split(path.sep).filter((part) => part !== '').length;
 }
@@ -29,19 +86,25 @@ function getPathDepth(abs_path) {
  * @returns {string}
  */
 function rewritePathPrefix(abs_path, old_prefix, new_prefix) {
+  if (typeof abs_path !== 'string') return '';
+  if (typeof old_prefix !== 'string' || typeof new_prefix !== 'string') return abs_path;
+  const isWin = process.platform === 'win32';
   const normalized_path = path.normalize(abs_path);
   const normalized_old = path.normalize(old_prefix);
   const normalized_new = path.normalize(new_prefix);
 
-  if (normalized_path === normalized_old) {
+  const cmpPath = isWin ? normalized_path.toLowerCase() : normalized_path;
+  const cmpOld = isWin ? normalized_old.toLowerCase() : normalized_old;
+
+  if (cmpPath === cmpOld) {
     return normalized_new;
   }
 
-  const bordered_old = normalized_old.endsWith(path.sep)
-    ? normalized_old
-    : `${normalized_old}${path.sep}`;
+  const bordered_old = cmpOld.endsWith(path.sep)
+    ? cmpOld
+    : `${cmpOld}${path.sep}`;
 
-  if (!normalized_path.startsWith(bordered_old)) {
+  if (!cmpPath.startsWith(bordered_old)) {
     return abs_path;
   }
 
@@ -59,9 +122,12 @@ function rewritePathPrefix(abs_path, old_prefix, new_prefix) {
  * @returns {string}
  */
 function rewriteDescendantPathPrefix(abs_path, old_prefix, new_prefix) {
+  if (typeof abs_path !== 'string' || typeof old_prefix !== 'string') return abs_path;
   const normalized_path = path.normalize(abs_path);
   const normalized_old = path.normalize(old_prefix);
-  if (normalized_path === normalized_old) {
+  const cmpPath = process.platform === 'win32' ? normalized_path.toLowerCase() : normalized_path;
+  const cmpOld = process.platform === 'win32' ? normalized_old.toLowerCase() : normalized_old;
+  if (cmpPath === cmpOld) {
     return abs_path;
   }
   return rewritePathPrefix(abs_path, old_prefix, new_prefix);
@@ -164,14 +230,70 @@ async function rollbackPhaseBFailure(completed_b_entries, phase_a_entries) {
   await rollbackPhaseA(phase_a_entries);
 }
 
+function isFilesystemRoot(p) {
+  const resolved = path.resolve(p);
+  return path.dirname(resolved) === resolved;
+}
+
+function validatePlanOps(all_ops) {
+  if (all_ops.length > MAX_RENAME_OPS) {
+    return { ok: false, error: `Số thao tác đổi tên vượt quá giới hạn (${MAX_RENAME_OPS}).` };
+  }
+  const normalizedOps = [];
+  for (const op_value of all_ops) {
+    if (!op_value || typeof op_value !== 'object') {
+      return { ok: false, error: 'Thao tác đổi tên không hợp lệ.' };
+    }
+    if (typeof op_value.fromAbs !== 'string' || hasControlChars(op_value.fromAbs) || hasDotDotSegment(op_value.fromAbs)) {
+      return { ok: false, error: 'Đường dẫn nguồn không hợp lệ.' };
+    }
+    const fromAbs = op_value.fromAbs.trim();
+    if (!fromAbs || !path.isAbsolute(fromAbs) || isFilesystemRoot(fromAbs)) {
+      return { ok: false, error: 'Đường dẫn nguồn không hợp lệ.' };
+    }
+    if (op_value.opType !== 'delete') {
+      if (typeof op_value.toAbs !== 'string' || hasControlChars(op_value.toAbs) || hasDotDotSegment(op_value.toAbs)) {
+        return { ok: false, error: 'Đường dẫn đích không hợp lệ.' };
+      }
+      const toAbs = op_value.toAbs.trim();
+      const base = toAbs ? path.basename(toAbs) : '';
+      if (
+        !toAbs ||
+        !path.isAbsolute(toAbs) ||
+        isFilesystemRoot(toAbs) ||
+        CONTROL_CHAR_RE.test(base)
+      ) {
+        return { ok: false, error: 'Đường dẫn đích không hợp lệ.' };
+      }
+      normalizedOps.push({ ...op_value, fromAbs, toAbs });
+    } else {
+      normalizedOps.push({ ...op_value, fromAbs });
+    }
+  }
+  return { ok: true, normalizedOps };
+}
+
 async function applyRenamePlan(opts = {}) {
   resetRenameCancel();
-  const all_ops = Array.isArray(opts.ops) ? opts.ops : [];
-  const onProgress = typeof opts.onProgress === 'function' ? opts.onProgress : () => {};
-  const trash_item = typeof opts.trashItem === 'function' ? opts.trashItem : null;
+  const safeOpts = opts && typeof opts === 'object' ? opts : {};
+  const all_ops = Array.isArray(safeOpts.ops) ? safeOpts.ops : [];
+  const onProgress = typeof safeOpts.onProgress === 'function' ? safeOpts.onProgress : () => {};
+  const trash_item = typeof safeOpts.trashItem === 'function' ? safeOpts.trashItem : null;
 
-  const delete_ops = all_ops.filter((op_value) => op_value.opType === 'delete');
-  const rename_ops = all_ops.filter((op_value) => op_value.opType !== 'delete');
+  const validation = validatePlanOps(all_ops);
+  if (!validation.ok) {
+    return {
+      ok: false,
+      renamed: 0,
+      cancelled: false,
+      error: validation.error,
+      undoOps: [],
+    };
+  }
+
+  const normalized_ops = validation.normalizedOps;
+  const delete_ops = normalized_ops.filter((op_value) => op_value.opType === 'delete');
+  const rename_ops = normalized_ops.filter((op_value) => op_value.opType !== 'delete');
 
   let deleted_count = 0;
   if (delete_ops.length > 0) {
@@ -185,6 +307,18 @@ async function applyRenamePlan(opts = {}) {
       };
     }
 
+    for (const delete_op of delete_ops) {
+      if (await isUnsafePathOrParentAsync(delete_op.fromAbs)) {
+        return {
+          ok: false,
+          renamed: 0,
+          cancelled: false,
+          error: 'Refusing to delete symlink or through symlinked parent',
+          undoOps: [],
+        };
+      }
+    }
+
     for (let index = 0; index < delete_ops.length; index += 1) {
       if (isCancelled()) {
         return {
@@ -196,6 +330,9 @@ async function applyRenamePlan(opts = {}) {
       }
       const delete_op = delete_ops[index];
       try {
+        if (await isUnsafePathOrParentAsync(delete_op.fromAbs)) {
+          throw new Error('Refusing to delete symlink or through symlinked parent');
+        }
         await trash_item(delete_op.fromAbs);
         deleted_count += 1;
         onProgress({
@@ -251,8 +388,9 @@ async function applyRenamePlan(opts = {}) {
  * @param {{ ops: Array<{ fromAbs: string, toAbs: string }>, onProgress?: Function }} opts
  */
 async function applyRenameOpsOnly(opts = {}) {
-  const rename_ops = Array.isArray(opts.ops) ? opts.ops : [];
-  const onProgress = typeof opts.onProgress === 'function' ? opts.onProgress : () => {};
+  const safeOpts = opts && typeof opts === 'object' ? opts : {};
+  const rename_ops = Array.isArray(safeOpts.ops) ? safeOpts.ops : [];
+  const onProgress = typeof safeOpts.onProgress === 'function' ? safeOpts.onProgress : () => {};
   const total_count = rename_ops.length;
 
   if (total_count === 0) {
@@ -260,6 +398,17 @@ async function applyRenameOpsOnly(opts = {}) {
   }
 
   const resolved_ops = resolveNestedDestinationPaths(rename_ops);
+  for (const op_value of resolved_ops) {
+    if ((await isUnsafePathOrParentAsync(op_value.fromAbs)) || (await isUnsafePathOrParentAsync(op_value.toAbs))) {
+      return {
+        ok: false,
+        renamed: 0,
+        cancelled: false,
+        error: 'Refusing symlink source, destination, or parent in rename plan',
+        undoOps: [],
+      };
+    }
+  }
   const deepest_first_ops = [...resolved_ops].sort(
     (left, right) => getPathDepth(right.fromAbs) - getPathDepth(left.fromAbs)
   );
@@ -277,6 +426,9 @@ async function applyRenameOpsOnly(opts = {}) {
     const current_op = deepest_first_ops[index];
     const temp_abs = createTempAbs(current_op.fromAbs);
     try {
+      if (await isUnsafePathOrParentAsync(current_op.fromAbs)) {
+        throw new Error('Refusing symlink source or parent during rename');
+      }
       await renamePath(current_op.fromAbs, temp_abs);
       const phase_entry = {
         fromAbs: current_op.fromAbs,
@@ -325,6 +477,9 @@ async function applyRenameOpsOnly(opts = {}) {
     const entry = shallowest_first_entries[index];
     const old_temp_abs = entry.tempAbs;
     try {
+      if (await isUnsafePathOrParentAsync(entry.toAbs)) {
+        throw new Error('Refusing to overwrite symlink destination or symlinked parent');
+      }
       await renamePath(old_temp_abs, entry.toAbs);
       completed_b_entries.push(entry);
       // Nested temps that lived under this temp now live under the final path
@@ -367,8 +522,9 @@ async function applyRenameOpsOnly(opts = {}) {
  */
 async function applyUndoOps(opts = {}) {
   resetRenameCancel();
-  const undo_ops = Array.isArray(opts.undoOps) ? opts.undoOps : [];
-  const onProgress = typeof opts.onProgress === 'function' ? opts.onProgress : () => {};
+  const safeOpts = opts && typeof opts === 'object' ? opts : {};
+  const undo_ops = Array.isArray(safeOpts.undoOps) ? safeOpts.undoOps : [];
+  const onProgress = typeof safeOpts.onProgress === 'function' ? safeOpts.onProgress : () => {};
 
   const apply_result = await applyRenamePlan({
     ops: undo_ops,
@@ -385,6 +541,7 @@ async function applyUndoOps(opts = {}) {
 }
 
 module.exports = {
+  MAX_RENAME_OPS,
   requestCancelRename,
   resetRenameCancel,
   applyRenamePlan,

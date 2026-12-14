@@ -65,6 +65,19 @@ async function isCloudflareChallengePage(web_contents) {
   }
 }
 
+function assertHttpUrl(rawUrl) {
+  let parsed;
+  try {
+    parsed = new URL(String(rawUrl || ''));
+  } catch {
+    throw new Error(`Invalid URL: ${rawUrl}`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`Unsupported URL protocol "${parsed.protocol}": only http/https allowed`);
+  }
+  return parsed;
+}
+
 /**
  * Load a URL in a hidden BrowserWindow and run callback when real content is ready.
  * @param {string} page_url
@@ -77,8 +90,16 @@ async function isCloudflareChallengePage(web_contents) {
  * @returns {Promise<any>}
  */
 async function runBrowserWindow(page_url, on_ready, options = {}) {
-  const timeout_ms = options.timeout || 90000;
-  const wait_after_load_ms = options.waitAfterLoad ?? 2000;
+  assertHttpUrl(page_url);
+  if (typeof on_ready !== 'function') {
+    throw new TypeError('on_ready must be a function');
+  }
+
+  const opts = options && typeof options === 'object' ? options : {};
+  const rawTimeout = Number(opts.timeout);
+  const timeout_ms = Number.isFinite(rawTimeout) ? Math.min(180_000, Math.max(1000, rawTimeout)) : 90000;
+  const rawWait = opts.waitAfterLoad === undefined || opts.waitAfterLoad === null ? 2000 : Number(opts.waitAfterLoad);
+  const wait_after_load_ms = Number.isFinite(rawWait) ? Math.min(30_000, Math.max(0, rawWait)) : 2000;
 
   return new Promise((resolve, reject) => {
     let win = null;
@@ -103,6 +124,7 @@ async function runBrowserWindow(page_url, on_ready, options = {}) {
     timeout_id = setTimeout(() => {
       finish(new Error(`Timeout after ${timeout_ms}ms`), true);
     }, timeout_ms);
+    timeout_id.unref?.();
 
     try {
       win = new BrowserWindow({
@@ -112,11 +134,14 @@ async function runBrowserWindow(page_url, on_ready, options = {}) {
         webPreferences: {
           nodeIntegration: false,
           contextIsolation: true,
+          sandbox: true,
           javascript: true,
         },
       });
 
-      const ua = options.userAgent || getBrowserUserAgent();
+      win.webContents?.setWindowOpenHandler?.(() => ({ action: 'deny' }));
+
+      const ua = opts.userAgent || getBrowserUserAgent();
       win.webContents.setUserAgent(ua);
 
       win.webContents.on('did-fail-load', (_event, error_code, error_description) => {
@@ -143,9 +168,9 @@ async function runBrowserWindow(page_url, on_ready, options = {}) {
       });
 
       const setupCookiesAndLoad = async () => {
-        if (options.cookie && win?.webContents?.session?.cookies) {
+        if (opts.cookie && win?.webContents?.session?.cookies) {
           try {
-            const cookiePairs = String(options.cookie)
+            const cookiePairs = String(opts.cookie)
               .split(';')
               .map((s) => s.trim())
               .filter(Boolean);

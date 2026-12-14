@@ -28,6 +28,9 @@ const {
   rewriteComixRequestHeader,
   collectComixChaptersViaInPageGet,
   formatComixChapterProgress,
+  discoverComixApiClientsFromModule,
+  normalizeComixChaptersApiResponse,
+  resolveComixInPageClients,
   COMIX_SCRAPE_CHAPTERS_SCRIPT,
   parseComixMangaMetaFromHtml,
   extractComixCoverFromEmbeddedJson,
@@ -76,12 +79,262 @@ function mock_comix_browser_window({ page_title, page_html, chapter_items } = {}
 }
 
 describe('comix chapter pager request header', () => {
-  test('synthetic pager clicks are not sent as untrusted reads', () => {
+  test('page script avoids XHR tamper detection and does not clobber window.__comixAk before live discovery', () => {
     expect(rewriteComixRequestHeader('X-Rt', '1')).toBe('0');
     expect(rewriteComixRequestHeader('x-rt', '1')).toBe('0');
     expect(rewriteComixRequestHeader('Accept', 'application/json')).toBe('application/json');
-    expect(COMIX_SCRAPE_CHAPTERS_SCRIPT).toContain('rewriteComixRequestHeader');
-    expect(COMIX_SCRAPE_CHAPTERS_SCRIPT).toContain('setRequestHeader');
+    expect(COMIX_SCRAPE_CHAPTERS_SCRIPT).not.toMatch(
+      /XMLHttpRequest\.prototype\.setRequestHeader\s*=/,
+    );
+    expect(COMIX_SCRAPE_CHAPTERS_SCRIPT).toContain('discoverComixApiClientsFromModule');
+    expect(COMIX_SCRAPE_CHAPTERS_SCRIPT).toContain('normalizeComixChaptersApiResponse');
+    expect(COMIX_SCRAPE_CHAPTERS_SCRIPT).toContain('getFallbackAk');
+  });
+
+  test('discoverComixApiClientsFromModule selects Proxy-wrapped manga and chapter services via React Query keys', () => {
+    const hideOwnKeys = (target) =>
+      new Proxy(target, {
+        get: (obj, prop) => (typeof obj[prop] === 'function' ? obj[prop].bind(obj) : obj[prop]),
+        has: () => false,
+        ownKeys: () => [],
+        getOwnPropertyDescriptor: () => undefined,
+      });
+
+    const queryKeysRoot = {
+      mangaKeys: {
+        list: (q) => ['manga', 'list', q],
+        detail: (id) => ['manga', 'detail', id],
+        chapters: (id, p) => ['manga', 'chapters', id, p],
+        recommended: (id) => ['manga', 'recommended', id],
+        groups: (id) => ['manga', 'groups', id],
+        covers: (id) => ['manga', 'covers', id],
+      },
+      chapterKeys: {
+        detail: (id) => ['chapters', 'detail', id],
+      },
+      groupKeys: {
+        list: (q) => ['groups', 'list', q],
+        chapters: (id, p) => ['groups', 'chapters', id, p],
+      },
+    };
+
+    const groupsService = hideOwnKeys({
+      list: async () => ({}),
+      detail: async () => ({}),
+      chapters: async () => ({ source: 'groups' }),
+    });
+    const mangaService = hideOwnKeys({
+      list: async () => ({}),
+      detail: async () => ({}),
+      chapters: async () => ({ source: 'manga' }),
+      recommended: async () => ({}),
+      groups: async () => ({}),
+      covers: async () => ({}),
+    });
+    const chapterDetailService = hideOwnKeys({
+      detail: async () => ({ source: 'chapter-detail' }),
+      like: async () => ({}),
+    });
+
+    const fakeApicoreMod = {
+      v: queryKeysRoot,
+      i: groupsService,
+      f: mangaService,
+      n: chapterDetailService,
+      unrelated: () => 'hello',
+    };
+
+    const discovered = discoverComixApiClientsFromModule(fakeApicoreMod);
+    expect(discovered).not.toBeNull();
+    expect(discovered.chaptersClient).toBe(mangaService);
+    expect(discovered.chaptersMethod).toBe('chapters');
+    expect(discovered.chapterDetailClient).toBe(chapterDetailService);
+    expect(discovered.chapterDetailMethod).toBe('detail');
+  });
+
+  test('normalizeComixChaptersApiResponse handles standard and obfuscated Vite responses uniformly', () => {
+    const standard = {
+      items: [{ url: '/title/9058-x/1-chapter-1', number: 1 }],
+      meta: { page: 1, lastPage: 1, hasNext: false, total: 1 },
+    };
+    expect(normalizeComixChaptersApiResponse(standard, 1, 100)).toEqual(standard);
+
+    const mangledMultiPage = {
+      Qh: [
+        {
+          El: 11870846,
+          sP: 117,
+          ea: 0,
+          r6: '',
+          X9: false,
+          O9: { sZ: 267, r6: 'MagusManga' },
+          Ws: '/title/9058-frozen-wolf-fire-dragon/11870846-chapter-117',
+        },
+        {
+          El: 11870800,
+          sP: 116.5,
+          ea: 0,
+          r6: 'Extra',
+          X9: true,
+          O9: null,
+          Ws: '/title/9058-frozen-wolf-fire-dragon/11870800-chapter-116-5',
+        },
+      ],
+      SV: {
+        MX: 340,
+        mJ: 100,
+        m5: 1,
+        QL: 4,
+        qY: 1,
+        HL: 100,
+        th: true,
+        Bs: false,
+      },
+    };
+    const normalized = normalizeComixChaptersApiResponse(mangledMultiPage, 1, 100);
+    expect(normalized.items).toEqual([
+      {
+        url: '/title/9058-frozen-wolf-fire-dragon/11870846-chapter-117',
+        number: 117,
+        group: { name: 'MagusManga' },
+        creator: null,
+        isOfficial: false,
+      },
+      {
+        url: '/title/9058-frozen-wolf-fire-dragon/11870800-chapter-116-5',
+        number: 116.5,
+        group: null,
+        creator: null,
+        isOfficial: true,
+      },
+    ]);
+    // 2 items returned on page 1 while total is 340 -> effective perPage=2 -> lastPage=170
+    expect(normalized.meta.total).toBe(340);
+    expect(normalized.meta.hasNext).toBe(true);
+    expect(normalized.meta.lastPage).toBe(170);
+
+    // Full page of 100 items on page 1 with total=340 -> lastPage=4
+    const fullPageItems = Array.from({ length: 100 }, (_, i) => ({
+      a1: 1000 + i,
+      b2: 340 - i,
+      c3: false,
+      d4: `/title/9058-frozen-wolf-fire-dragon/${1000 + i}-chapter-${340 - i}`,
+    }));
+    const fullNormalized = normalizeComixChaptersApiResponse(
+      { list: fullPageItems, info: { t: 340, p: 1, lp: 4, hn: true } },
+      1,
+      100,
+    );
+    expect(fullNormalized.items).toHaveLength(100);
+    expect(fullNormalized.items[0].number).toBe(340);
+    expect(fullNormalized.meta.lastPage).toBe(4);
+    expect(fullNormalized.meta.hasNext).toBe(true);
+  });
+
+  test('fetchComixTitlePageViaBrowser dispatches a trusted Shift input event on page >= 2 requests', async () => {
+    const sendInputEvent = jest.fn();
+    BrowserWindow.mockImplementation(() => {
+      const handlers = {};
+      return {
+        webContents: {
+          setUserAgent: jest.fn(),
+          sendInputEvent,
+          getURL: jest.fn(() => 'https://comix.to/title/9058-frozen-wolf-fire-dragon'),
+          session: session.defaultSession,
+          executeJavaScript: jest.fn(async (script) => {
+            const src = String(script);
+            if (src.trim() === 'document.title') return 'Frozen Wolf, Fire Dragon - Comix';
+            if (src.includes('document.documentElement.outerHTML')) return TITLE_PAGE_HTML;
+            if (src.includes('mchap-list')) {
+              const onConsole = handlers['console-message'];
+              if (typeof onConsole === 'function') {
+                onConsole({ message: 'COMIX_CHAPTER_PROGRESS {"phase":"request","page":1}' });
+                onConsole({ message: 'COMIX_CHAPTER_PROGRESS {"phase":"request","page":2}' });
+              }
+              return {
+                items: [
+                  {
+                    href: '/title/9058-frozen-wolf-fire-dragon/11234489-chapter-105',
+                    num: '105',
+                    group: 'Lua Comic',
+                  },
+                ],
+                pages: 2,
+              };
+            }
+            return null;
+          }),
+          on: jest.fn((event, cb) => {
+            handlers[event] = cb;
+          }),
+          removeListener: jest.fn(),
+        },
+        isDestroyed: jest.fn(() => false),
+        destroy: jest.fn(),
+        loadURL: jest.fn(() => {
+          queueMicrotask(() => {
+            if (typeof handlers['did-finish-load'] === 'function') {
+              handlers['did-finish-load']();
+            }
+          });
+        }),
+      };
+    });
+
+    const result = await load('https://comix.to/title/9058-frozen-wolf-fire-dragon', {
+      waitAfterLoad: 0,
+    });
+    expect(result.ok).toBe(true);
+    expect(sendInputEvent).toHaveBeenCalledWith({ type: 'keyDown', keyCode: 'Shift' });
+    expect(sendInputEvent).toHaveBeenCalledWith({ type: 'keyUp', keyCode: 'Shift' });
+  });
+
+  test('resolveComixInPageClients prioritizes apicore chunks, ignores secure/main, and falls back to legacy .get(', async () => {
+    const origPerf = global.performance;
+    const origDoc = global.document;
+    const imported = [];
+    const legacyGet = () => ({ get: () => {} });
+    global.performance = {
+      getEntriesByType: () => [
+        { name: 'https://comix.to/assets/build/abc/dist/secure-123.js' },
+        { name: 'https://comix.to/assets/build/abc/dist/main-123.js' },
+        { name: 'https://comix.to/assets/build/abc/dist/other-chunk.js?v=1' },
+        { name: 'https://comix.to/assets/build/abc/dist/apicore-xyz.js' },
+      ],
+    };
+    global.document = { querySelectorAll: () => [] };
+    try {
+      const fakeChaptersClient = { chapters: jest.fn() };
+      const resSemantic = await resolveComixInPageClients(
+        (mod) => (mod.isApicore ? { chaptersClient: fakeChaptersClient, chaptersMethod: 'chapters' } : null),
+        async (url) => {
+          imported.push(url);
+          return url.includes('apicore') ? { isApicore: true } : { client: { get: legacyGet } };
+        },
+      );
+      expect(imported).toEqual(['https://comix.to/assets/build/abc/dist/apicore-xyz.js']);
+      expect(resSemantic.semantic.chaptersClient).toBe(fakeChaptersClient);
+
+      imported.length = 0;
+      const resLegacy = await resolveComixInPageClients(
+        () => null,
+        async (url) => {
+          imported.push(url);
+          if (url.includes('other-chunk')) {
+            return { api: { get: function getFn() { return axios.get('/x'); } } };
+          }
+          return {};
+        },
+      );
+      expect(imported).toEqual([
+        'https://comix.to/assets/build/abc/dist/apicore-xyz.js',
+        'https://comix.to/assets/build/abc/dist/other-chunk.js?v=1',
+      ]);
+      expect(typeof resLegacy.legacyGet).toBe('function');
+    } finally {
+      global.performance = origPerf;
+      global.document = origDoc;
+    }
   });
 
   test('in-page API collector walks all pages with limit 100 beyond 100 chapters without untrusted clicks', async () => {

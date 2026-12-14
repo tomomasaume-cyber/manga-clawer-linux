@@ -1,6 +1,6 @@
 {
   "name": "manga-crawler",
-  "version": "3.0.56",
+  "version": "4.0.0",
   "description": "Sưu Tầm Ebook Truyện Tranh — tải truyện tranh",
   "main": "electron/main.js",
   "scripts": {
@@ -186,6 +186,7 @@
   "dependencies": {
     "@napi-rs/canvas": "~0.1.97",
     "@noble/ciphers": "^2.4.0",
+    "@tanstack/react-virtual": "^3.14.28",
     "archiver": "^7.0.1",
     "axios": "^1.13.5",
     "cheerio": "^1.0.0",

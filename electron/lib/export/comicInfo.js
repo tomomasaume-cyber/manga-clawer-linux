@@ -5,12 +5,21 @@
  */
 function escapeXml(str) {
   return String(str || '')
+    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&apos;');
 }
+
+const XML_ENTITIES = {
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+};
 
 /**
  * Generate standard ComicRack 2.0 ComicInfo.xml metadata for CBZ archives.
@@ -25,9 +34,10 @@ function escapeXml(str) {
  * @returns {string} XML content
  */
 function generateComicInfoXml(opts = {}) {
-  const title = String(opts.title || '').trim();
-  const series = String(opts.series || opts.title || '').trim();
-  const items = Array.isArray(opts.items) ? opts.items : [];
+  const safeOpts = opts && typeof opts === 'object' ? opts : {};
+  const title = String(safeOpts.title || '').trim();
+  const series = String(safeOpts.series || safeOpts.title || '').trim();
+  const items = Array.isArray(safeOpts.items) ? safeOpts.items : [];
   const pageCount = items.length;
 
   const lines = [
@@ -41,11 +51,11 @@ function generateComicInfoXml(opts = {}) {
   if (series) {
     lines.push(`  <Series>${escapeXml(series)}</Series>`);
   }
-  if (Number.isFinite(opts.number)) {
-    lines.push(`  <Number>${opts.number}</Number>`);
+  if (Number.isFinite(safeOpts.number)) {
+    lines.push(`  <Number>${safeOpts.number}</Number>`);
   }
-  if (Number.isFinite(opts.count)) {
-    lines.push(`  <Count>${opts.count}</Count>`);
+  if (Number.isFinite(safeOpts.count)) {
+    lines.push(`  <Count>${safeOpts.count}</Count>`);
   }
 
   lines.push(`  <PageCount>${pageCount}</PageCount>`);
@@ -82,7 +92,7 @@ function generateComicInfoXml(opts = {}) {
  * @returns {Array<{ imageIndex: number, title: string }>|null}
  */
 function parseComicInfoBookmarks(xmlContent) {
-  if (!xmlContent || typeof xmlContent !== 'string') return null;
+  if (!xmlContent || typeof xmlContent !== 'string' || xmlContent.length > 5 * 1024 * 1024) return null;
   const pageMatches = [...xmlContent.matchAll(/<Page\s+([^>]+)\/>/gi)];
   if (!pageMatches.length) return null;
 
@@ -93,12 +103,9 @@ function parseComicInfoBookmarks(xmlContent) {
     const bmMatch = attrs.match(/Bookmark\s*=\s*["']([^"']+)["']/i);
     if (imgMatch && bmMatch) {
       const idx = parseInt(imgMatch[1], 10);
-      const title = bmMatch[1].trim()
-        .replace(/&amp;/g, '&')
-        .replace(/&lt;/g, '<')
-        .replace(/&gt;/g, '>')
-        .replace(/&quot;/g, '"')
-        .replace(/&apos;/g, "'");
+      const title = bmMatch[1]
+        .trim()
+        .replace(/&(amp|lt|gt|quot|apos);/g, (_, name) => XML_ENTITIES[name]);
       if (title) bookmarks.push({ imageIndex: idx, title });
     }
   }

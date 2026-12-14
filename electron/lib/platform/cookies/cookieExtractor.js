@@ -1,12 +1,17 @@
+'use strict';
+
 const { BrowserWindow, session } = require('electron');
 
 const hooked_cookie_sessions = new WeakSet();
 const POISONED_GOOGLE_COOKIE_NAMES = new Set(['__Host-GAPS', 'OTZ', 'NID']);
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const CONTROL_CHAR_GLOBAL_RE = /[\x00-\x1f\x7f]/g;
+const GOOGLE_ACCOUNTS_HOST_RE = /^accounts\.google\.(?:com|[a-z]{2}|co\.[a-z]{2}|com\.[a-z]{2})$/;
 
 function genuineElectronUserAgent(baseUa) {
   const electron_version = (process.versions && process.versions.electron) || '0.0.0';
   const electron_token = `Electron/${electron_version}`;
-  let user_agent = String(baseUa || '').replace(/manga-crawler\/\S+\s?/g, '');
+  let user_agent = String(baseUa || '').replace(CONTROL_CHAR_GLOBAL_RE, '').replace(/manga-crawler\/\S+\s?/g, '');
   if (!/Electron\/\S+/.test(user_agent)) {
     if (user_agent.includes('Safari/')) {
       user_agent = user_agent.replace('Safari/', `${electron_token} Safari/`);
@@ -20,15 +25,17 @@ function genuineElectronUserAgent(baseUa) {
 }
 
 function isGoogleSignInUrl(pageUrl) {
-  let hostname = '';
+  let u;
   try {
-    hostname = new URL(String(pageUrl || '')).hostname.toLowerCase();
+    u = new URL(String(pageUrl || ''));
   } catch {
     return false;
   }
+  if (u.protocol !== 'https:' && u.protocol !== 'http:') return false;
+  const hostname = u.hostname.toLowerCase();
   if (!hostname) return false;
+  if (GOOGLE_ACCOUNTS_HOST_RE.test(hostname)) return true;
   if (hostname === 'google.com' || hostname.endsWith('.google.com')) return true;
-  if (hostname.startsWith('accounts.google.')) return true;
   if (hostname === 'gstatic.com' || hostname.endsWith('.gstatic.com')) return true;
   if (hostname === 'googleapis.com' || hostname.endsWith('.googleapis.com')) return true;
   if (hostname === 'googleusercontent.com' || hostname.endsWith('.googleusercontent.com')) return true;
@@ -37,11 +44,13 @@ function isGoogleSignInUrl(pageUrl) {
 
 function applyCookiePopupRequestHeaders(headers, pageUrl, { chromeUa, electronUa } = {}) {
   const next_headers = { ...(headers || {}) };
+  const safeChromeUa = chromeUa ? String(chromeUa).replace(CONTROL_CHAR_GLOBAL_RE, '').trim() : '';
+  const safeElectronUa = electronUa ? String(electronUa).replace(CONTROL_CHAR_GLOBAL_RE, '').trim() : '';
   if (isGoogleSignInUrl(pageUrl)) {
-    if (electronUa) next_headers['User-Agent'] = electronUa;
+    if (safeElectronUa) next_headers['User-Agent'] = safeElectronUa;
     return next_headers;
   }
-  if (chromeUa) next_headers['User-Agent'] = chromeUa;
+  if (safeChromeUa) next_headers['User-Agent'] = safeChromeUa;
   return next_headers;
 }
 
@@ -64,11 +73,13 @@ async function clearRejectedGoogleAuthCookies(popupSession) {
       const cookie_name = cookie_row && cookie_row.name;
       if (!POISONED_GOOGLE_COOKIE_NAMES.has(String(cookie_name || ''))) continue;
       if (typeof popupSession.cookies.remove !== 'function') continue;
-      const host = String((cookie_row && cookie_row.domain) || domain).replace(/^\./, '');
+      const host = String((cookie_row && cookie_row.domain) || domain).replace(/^\./, '').trim();
+      if (!host || CONTROL_CHAR_RE.test(host) || /[/@\s]/.test(host)) continue;
+      const rawPath = String((cookie_row && cookie_row.path) || '/');
+      if (CONTROL_CHAR_RE.test(rawPath) || !rawPath.startsWith('/')) continue;
       const scheme = cookie_row && cookie_row.secure ? 'https://' : 'http://';
-      const cookie_path = (cookie_row && cookie_row.path) || '/';
       try {
-        await popupSession.cookies.remove(`${scheme}${host}${cookie_path}`, cookie_name);
+        await popupSession.cookies.remove(`${scheme}${host}${rawPath}`, cookie_name);
       } catch {
         /* ignore */
       }
@@ -87,6 +98,7 @@ function cookiePopupWebPreferences(popupSession) {
   const web_preferences = {
     nodeIntegration: false,
     contextIsolation: true,
+    sandbox: true,
   };
   if (popupSession) web_preferences.session = popupSession;
   return web_preferences;
@@ -374,6 +386,10 @@ async function collectCookiesForUrls(cookieStore, urls) {
       /* ignore */
     }
     for (const cookie_row of batch || []) {
+      if (!cookie_row || typeof cookie_row !== 'object') continue;
+      if (CONTROL_CHAR_RE.test(String(cookie_row.name || '')) || CONTROL_CHAR_RE.test(String(cookie_row.domain || ''))) {
+        continue;
+      }
       const cookie_copy = { ...cookie_row };
       if (!String(cookie_copy.domain || '').trim() && source_host) {
         cookie_copy.domain = source_host;
@@ -385,7 +401,8 @@ async function collectCookiesForUrls(cookieStore, urls) {
     }
   };
 
-  for (const raw of urls) {
+  for (const raw of Array.isArray(urls) ? urls : []) {
+    if (typeof raw === 'string' && CONTROL_CHAR_RE.test(raw)) continue;
     const url = String(raw || '').trim();
     if (!url || !/^https?:\/\//i.test(url)) continue;
     try {
@@ -468,7 +485,7 @@ function filterCookiesForTargetHost(cookies, targetUrl, currentUrl = '') {
     // Host-only cookies may omit domain; collectCookiesForUrls stamps it from the source URL.
     if (!d) return true;
     for (const host of allowedHosts) {
-      if (d === host || d.endsWith(`.${host}`) || host.endsWith(d)) {
+      if (d === host || d.endsWith(`.${host}`) || host.endsWith(`.${d}`)) {
         return true;
       }
     }
@@ -497,7 +514,7 @@ function isOauthLoginHost(requestHost) {
   const request_host = String(requestHost || '').toLowerCase();
   const exact_hosts = new Set(['google.com', 'facebook.com', 'fb.com', 'appleid.apple.com']);
   if (exact_hosts.has(request_host)) return true;
-  if (request_host.startsWith('accounts.google.')) return true;
+  if (GOOGLE_ACCOUNTS_HOST_RE.test(request_host)) return true;
   const oauth_suffixes = [
     '.google.com',
     '.googleapis.com',
@@ -518,6 +535,7 @@ function isOauthLoginHost(requestHost) {
  * @returns {boolean}
  */
 function shouldKeepWindowOpenInPopup(openUrl, targetUrl, currentUrl = '') {
+  if (typeof openUrl === 'string' && CONTROL_CHAR_RE.test(openUrl)) return false;
   const open_url = String(openUrl || '').trim();
   if (!open_url || !/^https?:\/\//i.test(open_url)) return false;
   return hostsMatch(open_url, targetUrl) || hostsMatch(open_url, currentUrl);
@@ -532,8 +550,9 @@ function shouldKeepWindowOpenInPopup(openUrl, targetUrl, currentUrl = '') {
  * @returns {'loadInParent' | 'allowChild' | 'deny'}
  */
 function decideWindowOpenInPopup(openUrl, targetUrl, currentUrl = '') {
+  if (typeof openUrl === 'string' && CONTROL_CHAR_RE.test(openUrl)) return 'deny';
   const open_url = String(openUrl || '').trim();
-  if (!open_url) return 'allowChild';
+  if (!open_url || open_url.toLowerCase() === 'about:blank') return 'allowChild';
   let parsed_url;
   try {
     parsed_url = new URL(open_url);
@@ -543,8 +562,14 @@ function decideWindowOpenInPopup(openUrl, targetUrl, currentUrl = '') {
   const url_scheme = String(parsed_url.protocol || '')
     .replace(/:$/, '')
     .toLowerCase();
-  if (url_scheme === 'about' || url_scheme === 'data' || url_scheme === 'blob') {
+  if (url_scheme === 'blob') {
     return 'allowChild';
+  }
+  if (url_scheme !== 'http' && url_scheme !== 'https') {
+    return 'deny';
+  }
+  if (parsed_url.username || parsed_url.password) {
+    return 'deny';
   }
   if (shouldKeepWindowOpenInPopup(open_url, targetUrl, currentUrl)) {
     return 'loadInParent';
@@ -599,9 +624,40 @@ function shouldShowOauthChildWindow(pageUrl) {
  * @param {string} targetUrl
  * @returns {Promise<{ cookies: object[], loginDetected: boolean }>}
  */
+function isAllowedPopupNavigationUrl(rawUrl) {
+  if (typeof rawUrl === 'string' && CONTROL_CHAR_RE.test(rawUrl)) return false;
+  const s = String(rawUrl || '').trim();
+  if (!s || /^about:blank$/i.test(s)) return true;
+  try {
+    const parsed = new URL(s);
+    return (
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:')
+      && Boolean(parsed.hostname)
+      && !parsed.username
+      && !parsed.password
+    );
+  } catch {
+    return false;
+  }
+}
+
 async function openLoginPopupAndGetCookies(targetUrl) {
-  const target = String(targetUrl || '').trim();
-  if (!target || !/^https?:\/\//i.test(target)) {
+  if (typeof targetUrl !== 'string' || CONTROL_CHAR_RE.test(targetUrl)) {
+    throw new Error('targetUrl không hợp lệ.');
+  }
+  const target = targetUrl.trim();
+  let parsedTarget;
+  try {
+    parsedTarget = new URL(target);
+  } catch {
+    throw new Error('targetUrl không hợp lệ.');
+  }
+  if (
+    (parsedTarget.protocol !== 'http:' && parsedTarget.protocol !== 'https:')
+    || !parsedTarget.hostname
+    || parsedTarget.username
+    || parsedTarget.password
+  ) {
     throw new Error('targetUrl không hợp lệ.');
   }
 
@@ -819,6 +875,11 @@ async function openLoginPopupAndGetCookies(targetUrl) {
           }
         };
         if (child_window.webContents && typeof child_window.webContents.on === 'function') {
+          child_window.webContents.on('will-navigate', (event, navUrl) => {
+            if (!isAllowedPopupNavigationUrl(navUrl)) {
+              event?.preventDefault?.();
+            }
+          });
           child_window.webContents.on('did-navigate', sync_child_visibility);
           child_window.webContents.on('did-navigate-in-page', sync_child_visibility);
           child_window.webContents.on('did-finish-load', sync_child_visibility);
@@ -860,7 +921,11 @@ async function openLoginPopupAndGetCookies(targetUrl) {
           }
         });
       };
-      popup.webContents.on('will-navigate', (_event, navUrl) => {
+      popup.webContents.on('will-navigate', (event, navUrl) => {
+        if (!isAllowedPopupNavigationUrl(navUrl)) {
+          event?.preventDefault?.();
+          return;
+        }
         syncPopupUserAgent(navUrl);
       });
       popup.webContents.on('did-navigate', (_event, navUrl) => {
@@ -894,6 +959,7 @@ module.exports = {
   genuineElectronUserAgent,
   clearRejectedGoogleAuthCookies,
   isGoogleSignInUrl,
+  isAllowedPopupNavigationUrl,
   attachDeniedWindowOpenHandler,
   resolveCookiePopupBackAction,
   webContentsCanGoBack,

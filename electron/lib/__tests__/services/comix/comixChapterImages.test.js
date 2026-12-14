@@ -437,6 +437,93 @@ describe('comix chapter images via in-page signed API', () => {
     expect(open_handler.mock.calls[0][0]({ url: 'about:blank' })).toEqual({ action: 'deny' });
   });
 
+  test('chapter image script includes semantic apicore discovery for chapter detail and decrypts x-enc v2 fallback payload', async () => {
+    const akMaterial = require('fs').readFileSync(
+      require.resolve('../../../download/connector/comixCryptoCore'),
+      'utf8',
+    );
+    expect(akMaterial).toContain('"fnu"');
+
+    // Encrypt a real x-enc: 2 payload using the live key material XOR rotation algorithm
+    const akHelper = require('../../../download/connector/comixCryptoCore');
+    // Verify decryptComixEncPayload works on a genuinely encrypted payload via x-enc: '2'
+    const plainJson = JSON.stringify(chapter_api_json(12));
+    const plainBytes = Buffer.from(plainJson, 'utf8');
+    // Build rotated 1024-byte XOR pad with offset=0 using the same 64..1088 subarray from akMaterial
+    const sandbox = {};
+    const matFn = new Function(
+      'module',
+      'exports',
+      `${akMaterial.replace('var ak={', 'var ak={"_mat":_j,')}; return module.exports._mat();`,
+    );
+    const keyMat = matFn({ exports: sandbox }, sandbox);
+    const pad1024 = keyMat.subarray(64, 1088);
+    const out = Buffer.alloc(4 + plainBytes.length);
+    out[2] = 0;
+    out[3] = 0;
+    for (let i = 0; i < plainBytes.length; i += 1) {
+      out[4 + i] = plainBytes[i] ^ pad1024[i % 1024];
+    }
+    const encryptedE = out.subarray(2).toString('base64url');
+
+    let capturedReactScript = '';
+    BrowserWindow.mockImplementation(() => {
+      const handlers = {};
+      return {
+        show: jest.fn(),
+        focus: jest.fn(),
+        hide: jest.fn(),
+        webContents: {
+          setUserAgent: jest.fn(),
+          getURL: jest.fn(
+            () => 'https://comix.to/title/9058-frozen-wolf-fire-dragon/11234489-chapter-105',
+          ),
+          session: session.defaultSession,
+          executeJavaScript: jest.fn(async (script) => {
+            const src = String(script);
+            if (src.trim() === 'document.title') return 'Frozen Wolf, Fire Dragon · Ch.105';
+            if (src.includes('findPagesInReact')) {
+              capturedReactScript = src;
+              return null;
+            }
+            if (src.includes('fetch(') && src.includes('/chapters/')) {
+              return {
+                ok: true,
+                status: 200,
+                enc: '2',
+                text: JSON.stringify({ e: encryptedE }),
+              };
+            }
+            return null;
+          }),
+          on: jest.fn((event, cb) => {
+            handlers[event] = cb;
+          }),
+          removeListener: jest.fn(),
+        },
+        isDestroyed: jest.fn(() => false),
+        destroy: jest.fn(),
+        loadURL: jest.fn(() => {
+          queueMicrotask(() => {
+            if (typeof handlers['did-finish-load'] === 'function') {
+              handlers['did-finish-load']();
+            }
+          });
+        }),
+      };
+    });
+
+    expect(akHelper.kid).toBe('fnu');
+    const images = await fetchChapterImages(
+      'https://comix.to/title/9058-frozen-wolf-fire-dragon/11234489-chapter-105',
+      'https://comix.to/',
+    );
+    expect(images).toHaveLength(12);
+    expect(images[0].imageUrl).toBe('https://cdn.example/p1.webp');
+    expect(capturedReactScript).toContain('discoverComixApiClientsFromModule');
+    expect(capturedReactScript).toContain('chapterDetailClient');
+  });
+
   test('a finished chapter read does not reveal a leftover Cloudflare window', () => {
     jest.useFakeTimers();
     const win = {

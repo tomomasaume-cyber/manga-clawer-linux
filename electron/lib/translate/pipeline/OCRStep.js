@@ -14,6 +14,13 @@ const logger = require('../../shared/logger');
 
 /** Manga OCR input size. */
 const OCR_INPUT_SIZE = 224;
+const MAX_OCR_REGIONS = 500;
+const MAX_VOCAB_BYTES = 10 * 1024 * 1024;
+const MAX_VOCAB_SIZE = 200_000;
+
+function isSafePathString(p) {
+  return typeof p === 'string' && p.trim().length > 0 && !p.includes('\0');
+}
 
 class OCRStep {
   /**
@@ -40,45 +47,58 @@ class OCRStep {
    * @returns {Promise<Array<{bbox: number[], text: string, confidence: number}>>}
    */
   async recognize(imageBuffer, detections, options = {}) {
-    const mode = options.mode || 'cloud';
-    const language = options.language || 'ja';
+    const safeOptions = options && typeof options === 'object' ? options : {};
+    const mode = safeOptions.mode || 'cloud';
+    const language = safeOptions.language || 'ja';
+
+    if (!Array.isArray(detections) || detections.length === 0) {
+      return [];
+    }
+    const validDetections = detections
+      .filter((d) => d && typeof d === 'object' && Array.isArray(d.bbox) && d.bbox.length >= 4)
+      .slice(0, MAX_OCR_REGIONS);
+    if (validDetections.length === 0) {
+      return [];
+    }
 
     const results = [];
 
     // 1. Try batch OCR first if supported by provider (single network call, immune to 429 rate limits, 10x faster)
-    if (mode === 'cloud' && typeof this._cloudProvider?.ocrBatch === 'function' && detections.length > 1) {
+    if (mode === 'cloud' && typeof this._cloudProvider?.ocrBatch === 'function' && validDetections.length > 1) {
       try {
         const crops = await Promise.all(
-          detections.map((d) => this._cropRegion(imageBuffer, d.bbox))
+          validDetections.map((d) => this._cropRegion(imageBuffer, d.bbox))
         );
         const batchTexts = await this._cloudProvider.ocrBatch(crops, language);
-        for (let i = 0; i < detections.length; i++) {
-          const t = batchTexts[i];
-          if (t && t.trim()) {
-            results.push({
-              bbox: detections[i].bbox,
-              textBbox: detections[i].textBbox || detections[i].bbox,
-              hasBubble: detections[i].hasBubble !== false,
-              text: t.trim(),
-              confidence: detections[i].confidence,
-              index: i,
-            });
+        if (Array.isArray(batchTexts)) {
+          for (let i = 0; i < validDetections.length; i++) {
+            const t = batchTexts[i];
+            if (typeof t === 'string' && t.trim()) {
+              results.push({
+                bbox: validDetections[i].bbox,
+                textBbox: validDetections[i].textBbox || validDetections[i].bbox,
+                hasBubble: validDetections[i].hasBubble !== false,
+                text: t.trim(),
+                confidence: validDetections[i].confidence,
+                index: i,
+              });
+            }
+          }
+          if (results.length > 0) {
+            logger.info(`[OCRStep] Batch OCR recognized ${results.length}/${validDetections.length} regions in 1 request.`);
+            return results;
           }
         }
-        if (results.length > 0) {
-          logger.info(`[OCRStep] Batch OCR recognized ${results.length}/${detections.length} regions in 1 request.`);
-          return results;
-        }
       } catch (batchErr) {
-        logger.warn('[OCRStep] Batch OCR failed:', batchErr.message);
+        logger.warn('[OCRStep] Batch OCR failed:', batchErr?.message || batchErr);
         const isQuota = Boolean(
-          batchErr.isQuota ||
-          /quota|429|resource_exhausted/i.test(batchErr.message || '')
+          batchErr?.isQuota ||
+          /quota|429|resource_exhausted/i.test(batchErr?.message || '')
         );
         if (isQuota) {
           logger.warn('[OCRStep] All Vision OCR keys exhausted quota (429). Aborting individual OCR fallback to prevent spamming.');
           results.isQuota = true;
-          results.quotaError = batchErr.message;
+          results.quotaError = batchErr?.message;
           return results;
         }
         logger.info('[OCRStep] Falling back to individual processing...');
@@ -106,7 +126,7 @@ class OCRStep {
           text = await this._localOCR(cropBuffer);
         }
 
-        if (text && text.trim()) {
+        if (typeof text === 'string' && text.trim()) {
           return {
             bbox: det.bbox,
             textBbox: det.textBbox || det.bbox,
@@ -117,18 +137,18 @@ class OCRStep {
           };
         }
       } catch (err) {
-        logger.warn(`[OCRStep] Failed to OCR region ${i}:`, err.message);
-        if (err.isQuota || /quota|429|resource_exhausted/i.test(err.message || '')) {
+        logger.warn(`[OCRStep] Failed to OCR region ${i}:`, err?.message || err);
+        if (err?.isQuota || /quota|429|resource_exhausted/i.test(err?.message || '')) {
           quotaExhausted = true;
-          quotaErrorMessage = err.message;
+          quotaErrorMessage = err?.message || '';
         }
       }
       return null;
     };
 
-    for (let i = 0; i < detections.length; i += CONCURRENCY) {
+    for (let i = 0; i < validDetections.length; i += CONCURRENCY) {
       if (quotaExhausted) break;
-      const chunk = detections.slice(i, i + CONCURRENCY);
+      const chunk = validDetections.slice(i, i + CONCURRENCY);
       const chunkResults = await Promise.all(
         chunk.map((det, idx) => processRegion(det, i + idx))
       );
@@ -142,7 +162,7 @@ class OCRStep {
       results.quotaError = quotaErrorMessage;
     }
 
-    logger.info(`[OCRStep] Recognized ${results.length}/${detections.length} regions.`);
+    logger.info(`[OCRStep] Recognized ${results.length}/${validDetections.length} regions.`);
     return results;
   }
 
@@ -150,17 +170,30 @@ class OCRStep {
    * Crop vùng text từ ảnh, thêm padding để không bị mất chữ mép.
    */
   async _cropRegion(imageBuffer, bbox) {
-    const [x, y, w, h] = bbox;
+    if (!Array.isArray(bbox) || bbox.length < 4) {
+      throw new Error('Invalid bbox');
+    }
+    const x = Number(bbox[0]);
+    const y = Number(bbox[1]);
+    const w = Number(bbox[2]);
+    const h = Number(bbox[3]);
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) {
+      throw new Error('Invalid bbox coordinates');
+    }
+
     const metadata = await sharp(imageBuffer).metadata();
+    if (!metadata.width || !metadata.height) {
+      throw new Error('Invalid image metadata');
+    }
 
     // Add padding (10% or min 4px) to ensure full characters are captured
     const padX = Math.max(4, Math.round(w * 0.1));
     const padY = Math.max(4, Math.round(h * 0.1));
 
-    const left = Math.max(0, x - padX);
-    const top = Math.max(0, y - padY);
-    const width = Math.min(w + 2 * padX, metadata.width - left);
-    const height = Math.min(h + 2 * padY, metadata.height - top);
+    const left = Math.max(0, Math.min(metadata.width - 1, Math.floor(x - padX)));
+    const top = Math.max(0, Math.min(metadata.height - 1, Math.floor(y - padY)));
+    const width = Math.max(1, Math.min(Math.round(w + 2 * padX), metadata.width - left));
+    const height = Math.max(1, Math.min(Math.round(h + 2 * padY), metadata.height - top));
 
     return sharp(imageBuffer)
       .extract({ left, top, width, height })
@@ -202,28 +235,33 @@ class OCRStep {
   }
 
   async _ensureLocalSessions() {
-    if (!this._ort) return;
+    if (!this._ort || !this._ort.InferenceSession) return;
 
-    if (!this._encoderSession && this._modelPaths['encoder.onnx'] && fs.existsSync(this._modelPaths['encoder.onnx'])) {
+    const encPath = this._modelPaths['encoder.onnx'];
+    if (!this._encoderSession && isSafePathString(encPath) && fs.existsSync(encPath)) {
       this._encoderSession = await this._ort.InferenceSession.create(
-        this._modelPaths['encoder.onnx'],
+        encPath,
         { executionProviders: ['cpu'] }
       );
     }
-    if (!this._decoderSession && this._modelPaths['decoder.onnx'] && fs.existsSync(this._modelPaths['decoder.onnx'])) {
+    const decPath = this._modelPaths['decoder.onnx'];
+    if (!this._decoderSession && isSafePathString(decPath) && fs.existsSync(decPath)) {
       this._decoderSession = await this._ort.InferenceSession.create(
-        this._modelPaths['decoder.onnx'],
+        decPath,
         { executionProviders: ['cpu'] }
       );
     }
     if (!this._vocab) {
-      let vocabPath = this._modelPaths['vocab.txt'];
+      let vocabPath = isSafePathString(this._modelPaths['vocab.txt']) ? this._modelPaths['vocab.txt'] : '';
       if (!vocabPath || !fs.existsSync(vocabPath)) {
         vocabPath = path.join(__dirname, '../assets/vocab.txt');
       }
-      if (fs.existsSync(vocabPath)) {
+      if (isSafePathString(vocabPath) && fs.existsSync(vocabPath)) {
         try {
-          this._vocab = fs.readFileSync(vocabPath, 'utf8').split(/\r?\n/);
+          const st = fs.statSync(vocabPath);
+          if (st.isFile() && st.size <= MAX_VOCAB_BYTES) {
+            this._vocab = fs.readFileSync(vocabPath, 'utf8').split(/\r?\n/).slice(0, MAX_VOCAB_SIZE);
+          }
         } catch (_) {
           this._vocab = null;
         }
@@ -268,8 +306,12 @@ class OCRStep {
           encoder_hidden_states: lastHiddenState,
         });
 
-        const logits = decOut.logits; // shape [1, seq_len, vocab_size]
-        const vocabSize = logits.dims[2];
+        const logits = decOut?.logits; // shape [1, seq_len, vocab_size]
+        if (!logits || !Array.isArray(logits.dims) || logits.dims.length < 3 || !logits.data) {
+          break;
+        }
+        const vocabSize = Math.min(MAX_VOCAB_SIZE, Number(logits.dims[2]) || 0);
+        if (vocabSize <= 0) break;
         const lastTokenOffset = (tokens.length - 1) * vocabSize;
         const data = logits.data;
 
@@ -313,10 +355,22 @@ class OCRStep {
 
   /** Release sessions. */
   async dispose() {
-    if (this._encoderSession) { await this._encoderSession.release(); this._encoderSession = null; }
-    if (this._decoderSession) { await this._decoderSession.release(); this._decoderSession = null; }
+    if (this._encoderSession) {
+      const s = this._encoderSession;
+      this._encoderSession = null;
+      await s.release();
+    }
+    if (this._decoderSession) {
+      const s = this._decoderSession;
+      this._decoderSession = null;
+      await s.release();
+    }
     this._vocab = null;
   }
 }
+
+OCRStep.MAX_OCR_REGIONS = MAX_OCR_REGIONS;
+OCRStep.MAX_VOCAB_BYTES = MAX_VOCAB_BYTES;
+OCRStep.MAX_VOCAB_SIZE = MAX_VOCAB_SIZE;
 
 module.exports = OCRStep;

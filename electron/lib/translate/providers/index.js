@@ -6,6 +6,42 @@
  */
 const logger = require('../../shared/logger');
 
+const MAX_ERROR_MESSAGE_LENGTH = 500;
+const DANGEROUS_PROVIDER_KEYS = new Set(['__proto__', 'constructor', 'prototype', 'toString', 'valueOf']);
+
+function sanitizeProviderBaseUrl(raw) {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  if (typeof raw !== 'string') {
+    throw new Error('Invalid provider baseUrl');
+  }
+  const s = raw.trim();
+  if (!s) return undefined;
+  if (s.length > 2048 || /[\r\n\u0000-\u001f\u007f]/.test(s)) {
+    throw new Error('Invalid provider baseUrl');
+  }
+  let parsed;
+  try {
+    parsed = new URL(s);
+  } catch {
+    throw new Error('Invalid provider baseUrl');
+  }
+  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) {
+    throw new Error('Invalid provider baseUrl protocol');
+  }
+  return s;
+}
+
+function redactSecrets(text) {
+  return String(text || '')
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [REDACTED]')
+    .replace(/\b(?:sk-[A-Za-z0-9_-]{10,}|AIza[A-Za-z0-9_-]{10,})\b/g, '[REDACTED]')
+    .replace(/([?&](?:key|api_key|apikey|token)=)[^&\s]+/gi, '$1[REDACTED]')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, MAX_ERROR_MESSAGE_LENGTH);
+}
+
 /**
  * Base class cho tất cả providers.
  * Mỗi provider implement translate() và optionally ocr().
@@ -169,19 +205,30 @@ const PROVIDER_INFO = {
  * Lazy-require để tránh load tất cả providers cùng lúc.
  */
 function createProvider(providerId, settings = {}) {
-  const provider = settings.providers?.[providerId];
-  const activeModel = (settings.translationProvider === providerId && settings.activeModel)
-    ? settings.activeModel
-    : (provider?.defaultModel || provider?.model || settings.activeModel);
+  if (typeof providerId !== 'string' || !providerId.trim() || DANGEROUS_PROVIDER_KEYS.has(providerId)) {
+    throw new Error(`Unknown provider: ${String(providerId)}`);
+  }
+  const safeSettings = settings && typeof settings === 'object' ? settings : {};
+  const providersMap = safeSettings.providers && typeof safeSettings.providers === 'object'
+    ? safeSettings.providers
+    : null;
+  const provider =
+    providersMap && Object.prototype.hasOwnProperty.call(providersMap, providerId)
+      ? providersMap[providerId]
+      : null;
+  const activeModel = (safeSettings.translationProvider === providerId && safeSettings.activeModel)
+    ? safeSettings.activeModel
+    : (provider?.defaultModel || provider?.model || safeSettings.activeModel);
 
   // 1. Kiểm tra cấu hình provider trong settings.providers (Schema mới Koharu)
-  if (provider) {
+  if (provider && typeof provider === 'object') {
     const pType = provider.type;
+    const baseUrl = sanitizeProviderBaseUrl(provider.baseUrl);
     if (pType === 'gemini') {
       const GeminiProvider = require('./GeminiProvider');
       return new GeminiProvider({
         apiKey: provider.credential,
-        baseUrl: provider.baseUrl,
+        baseUrl,
         model: activeModel,
       });
     }
@@ -189,7 +236,7 @@ function createProvider(providerId, settings = {}) {
       const OpenAIProvider = require('./OpenAIProvider');
       return new OpenAIProvider({
         apiKey: provider.credential,
-        baseUrl: provider.baseUrl,
+        baseUrl,
         model: activeModel,
       });
     }
@@ -197,7 +244,7 @@ function createProvider(providerId, settings = {}) {
       const ClaudeProvider = require('./ClaudeProvider');
       return new ClaudeProvider({
         apiKey: provider.credential,
-        baseUrl: provider.baseUrl,
+        baseUrl,
         model: activeModel,
       });
     }
@@ -205,7 +252,7 @@ function createProvider(providerId, settings = {}) {
       const DeepLProvider = require('./DeepLProvider');
       return new DeepLProvider({
         apiKey: provider.credential,
-        baseUrl: provider.baseUrl,
+        baseUrl,
       });
     }
     if (
@@ -227,7 +274,7 @@ function createProvider(providerId, settings = {}) {
         defaultModel = 'local-model';
       }
       return new OpenAICompatibleProvider({
-        endpoint: provider.baseUrl || defaultEndpoint,
+        endpoint: baseUrl || defaultEndpoint,
         key: provider.credential || defaultKey,
         model: activeModel || defaultModel,
       });
@@ -235,7 +282,7 @@ function createProvider(providerId, settings = {}) {
   }
 
   // 2. Fallback sang schema cũ (apiKeys) nếu chưa có trong providers
-  const apiKeys = settings.apiKeys || {};
+  const apiKeys = safeSettings.apiKeys && typeof safeSettings.apiKeys === 'object' ? safeSettings.apiKeys : {};
   switch (providerId) {
     case 'gemini': {
       const GeminiProvider = require('./GeminiProvider');
@@ -254,34 +301,43 @@ function createProvider(providerId, settings = {}) {
       return new DeepLProvider({ apiKey: apiKeys.deepl });
     }
     case 'google': {
-      const logger = require('../../shared/logger');
       logger.warn('[createProvider] Google Translate provider đã bị gỡ bỏ. Tự động chuyển sang Gemini.');
       const GeminiProvider = require('./GeminiProvider');
       return new GeminiProvider({ apiKey: apiKeys.gemini });
     }
     case 'ollama': {
       const OpenAICompatibleProvider = require('./OpenAICompatibleProvider');
+      const endpoint =
+        sanitizeProviderBaseUrl(safeSettings.ollamaEndpoint || apiKeys.openaiCompatible?.endpoint) ||
+        'http://localhost:11434/v1';
       return new OpenAICompatibleProvider({
-        endpoint: settings.ollamaEndpoint || apiKeys.openaiCompatible?.endpoint || 'http://localhost:11434/v1',
+        endpoint,
         key: apiKeys.ollama || apiKeys.openaiCompatible?.key || 'ollama',
-        model: activeModel || settings.ollamaModel || apiKeys.openaiCompatible?.model || 'qwen2.5:7b',
+        model: activeModel || safeSettings.ollamaModel || apiKeys.openaiCompatible?.model || 'qwen2.5:7b',
       });
     }
     case 'lmstudio': {
       const OpenAICompatibleProvider = require('./OpenAICompatibleProvider');
+      const endpoint = sanitizeProviderBaseUrl(safeSettings.lmStudioEndpoint) || 'http://localhost:1234/v1';
       return new OpenAICompatibleProvider({
-        endpoint: settings.lmStudioEndpoint || 'http://localhost:1234/v1',
+        endpoint,
         key: apiKeys.lmstudio || 'lm-studio',
-        model: activeModel || settings.lmStudioModel || 'local-model',
+        model: activeModel || safeSettings.lmStudioModel || 'local-model',
       });
     }
     case 'deepseek':
     case 'openrouter':
     case 'openai_compatible': {
       const OpenAICompatibleProvider = require('./OpenAICompatibleProvider');
-      return new OpenAICompatibleProvider(apiKeys.openaiCompatible || {
+      if (apiKeys.openaiCompatible && typeof apiKeys.openaiCompatible === 'object') {
+        const compat = { ...apiKeys.openaiCompatible };
+        if (compat.endpoint) compat.endpoint = sanitizeProviderBaseUrl(compat.endpoint);
+        return new OpenAICompatibleProvider(compat);
+      }
+      const keyVal = Object.prototype.hasOwnProperty.call(apiKeys, providerId) ? apiKeys[providerId] : '';
+      return new OpenAICompatibleProvider({
         endpoint: providerId === 'deepseek' ? 'https://api.deepseek.com' : (providerId === 'openrouter' ? 'https://openrouter.ai/api/v1' : 'http://localhost:11434/v1'),
-        key: apiKeys[providerId] || '',
+        key: keyVal || '',
         model: activeModel,
       });
     }
@@ -296,8 +352,9 @@ function createProvider(providerId, settings = {}) {
  */
 function formatProviderError(err, context = {}) {
   if (!err) return 'Lỗi không xác định';
-  if (typeof err === 'string') return err;
+  if (typeof err === 'string') return redactSecrets(err);
 
+  const safeContext = context && typeof context === 'object' ? context : {};
   const status = err.response?.status;
   const data = err.response?.data;
   let serverMsg = '';
@@ -306,14 +363,14 @@ function formatProviderError(err, context = {}) {
     if (data.includes('<html') || data.includes('<!DOCTYPE')) {
       serverMsg = 'Máy chủ trả về trang web HTML thay vì JSON API (có thể do Base URL sai hoặc bị Cloudflare chặn).';
     } else {
-      serverMsg = data.slice(0, 200);
+      serverMsg = redactSecrets(data.slice(0, 200));
     }
   } else if (data && typeof data === 'object') {
-    serverMsg = (typeof data.error === 'string' ? data.error : data.error?.message) || data.message || '';
+    serverMsg = redactSecrets((typeof data.error === 'string' ? data.error : data.error?.message) || data.message || '');
   }
 
   const code = err.code || '';
-  const model = context.model || '';
+  const model = safeContext.model || '';
 
   // 1. Lỗi mạng / Network / Connection
   if (code === 'ECONNREFUSED') {
@@ -322,7 +379,7 @@ function formatProviderError(err, context = {}) {
   if (code === 'ENOTFOUND') {
     return `Tên miền máy chủ không tồn tại (${code}). Vui lòng kiểm tra lại địa chỉ Base URL.`;
   }
-  if (code === 'ETIMEDOUT' || code === 'ECONNABORTED' || err.message?.toLowerCase().includes('timeout')) {
+  if (code === 'ETIMEDOUT' || code === 'ECONNABORTED' || String(err.message || '').toLowerCase().includes('timeout')) {
     return 'Quá thời gian kết nối (Timeout). Máy chủ phản hồi quá chậm hoặc mạng chập chờn.';
   }
   if (code === 'CERT_HAS_EXPIRED' || code === 'UNABLE_TO_VERIFY_LEAF_SIGNATURE') {
@@ -356,7 +413,15 @@ function formatProviderError(err, context = {}) {
       : `Máy chủ API trả về lỗi hệ thống (${status} Internal Server Error). Vui lòng thử lại sau.`;
   }
 
-  return serverMsg || err.message || 'Kết nối thất bại';
+  return redactSecrets(serverMsg || err.message) || 'Kết nối thất bại';
 }
 
-module.exports = { BaseProvider, PROVIDER_INFO, createProvider, formatProviderError };
+module.exports = {
+  BaseProvider,
+  PROVIDER_INFO,
+  createProvider,
+  formatProviderError,
+  sanitizeProviderBaseUrl,
+  redactSecrets,
+  MAX_ERROR_MESSAGE_LENGTH,
+};

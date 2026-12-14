@@ -26,14 +26,64 @@
 
 const crypto = require('crypto');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { Worker } = require('worker_threads');
+
+const DARWIN_SYSTEM_SYMLINK_PARENTS = new Set(['/var', '/tmp', '/etc']);
+
+function hasUnsafeParentDir(targetPath) {
+  let cur = path.dirname(path.resolve(targetPath));
+  while (true) {
+    if (!((process.platform === 'darwin' || os.type() === 'Darwin') && DARWIN_SYSTEM_SYMLINK_PARENTS.has(cur))) {
+      try {
+        const st = fs.lstatSync(cur);
+        if (st.isSymbolicLink() || !st.isDirectory()) return true;
+      } catch (err) {
+        if (!err || err.code !== 'ENOENT') return true;
+      }
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return false;
+}
+
+function isSymlinkSync(targetPath) {
+  try {
+    return fs.lstatSync(targetPath).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
 
 const SESSION_URI_PREFIX = 'pdf-session://';
 const PDF_PAGES_FOLDER = '_pdf_pages';
 
 const DEFAULT_SCALE = 1.5;
+const MIN_SCALE = 0.25;
+const MAX_SCALE = 6.0;
 const DEFAULT_PAGE_CACHE_LIMIT = 16;
+const MAX_PAGE_CACHE_LIMIT = 128;
+const MAX_PDF_PAGES = 10_000;
+const MAX_OPEN_SESSIONS = 16;
+const MAX_RENDER_QUEUE = 256;
+const WORKER_CALL_TIMEOUT_MS = 60_000;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+
+function normalizePdfSessionOptions(opts) {
+  const o = opts && typeof opts === 'object' ? opts : {};
+  const rawScale = Number(o.scale);
+  const scale = Number.isFinite(rawScale) && rawScale > 0
+    ? Math.max(MIN_SCALE, Math.min(MAX_SCALE, rawScale))
+    : DEFAULT_SCALE;
+  const rawLimit = Number(o.pageCacheLimit);
+  const pageCacheLimit = Number.isFinite(rawLimit) && rawLimit > 0
+    ? Math.max(1, Math.min(MAX_PAGE_CACHE_LIMIT, Math.floor(rawLimit)))
+    : DEFAULT_PAGE_CACHE_LIMIT;
+  return { scale, pageCacheLimit };
+}
 
 /** sessionId → SessionMetadata (main-thread side, no pdfDoc) */
 const SESSIONS = new Map();
@@ -83,10 +133,26 @@ function getWorker() {
   return pdfWorker;
 }
 
-function workerCall(payload) {
+function workerCall(payload, timeoutMs = WORKER_CALL_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
     const id = workerTaskSeq++;
-    workerPending.set(id, { resolve, reject });
+    const timer = setTimeout(() => {
+      if (workerPending.delete(id)) {
+        reject(new Error('PDF worker request timed out'));
+      }
+    }, timeoutMs);
+    if (typeof timer.unref === 'function') timer.unref();
+
+    workerPending.set(id, {
+      resolve: (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      reject: (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    });
     getWorker().postMessage({ id, ...payload });
   });
 }
@@ -96,11 +162,16 @@ function workerCall(payload) {
 // ---------------------------------------------------------------------------
 
 function isSessionUri(value) {
-  return typeof value === 'string' && value.trim().startsWith(SESSION_URI_PREFIX);
+  return (
+    typeof value === 'string' &&
+    !CONTROL_CHAR_RE.test(value) &&
+    value.trim().startsWith(SESSION_URI_PREFIX)
+  );
 }
 
 function sessionIdFromUri(value) {
-  const trimmed = String(value || '').trim();
+  if (typeof value !== 'string' || CONTROL_CHAR_RE.test(value)) return '';
+  const trimmed = value.trim();
   if (!trimmed.startsWith(SESSION_URI_PREFIX)) return '';
   return trimmed.slice(SESSION_URI_PREFIX.length);
 }
@@ -156,6 +227,9 @@ function enqueuePageRender(session, pageIndex) {
       });
     }
   }
+  if (session.renderQueue.length >= MAX_RENDER_QUEUE) {
+    return Promise.reject(new Error('Hàng đợi render PDF quá tải.'));
+  }
   return new Promise((resolve, reject) => {
     session.renderQueue.push({ pageIndex, resolve, reject });
     drainRenderQueue(session);
@@ -194,21 +268,27 @@ async function workerRenderPage(sessionId, pageIndex) {
  * Open a new PDF session. Heavy parsing runs in the worker thread.
  */
 async function openSession(pdfPath, opts = {}) {
-  const resolved = path.resolve(String(pdfPath || '').trim());
-  if (!resolved) return { ok: false, error: 'Đường dẫn PDF trống.' };
-  if (!fs.existsSync(resolved)) return { ok: false, error: 'Không tìm thấy file PDF.' };
+  if (typeof pdfPath !== 'string' || !pdfPath.trim()) {
+    return { ok: false, error: 'Đường dẫn PDF trống.' };
+  }
+  if (CONTROL_CHAR_RE.test(pdfPath)) {
+    return { ok: false, error: 'Đường dẫn PDF không hợp lệ.' };
+  }
+  const resolved = path.resolve(pdfPath.trim());
+  if (hasUnsafeParentDir(resolved)) {
+    return { ok: false, error: 'Đường dẫn PDF đi qua thư mục symlink không hợp lệ.' };
+  }
   let st;
   try {
-    st = fs.statSync(resolved);
+    st = fs.lstatSync(resolved);
   } catch (e) {
+    if (e && e.code === 'ENOENT') return { ok: false, error: 'Không tìm thấy file PDF.' };
     return { ok: false, error: String(e?.message || e) };
   }
+  if (st.isSymbolicLink()) return { ok: false, error: 'Không hỗ trợ symlink PDF.' };
   if (!st.isFile()) return { ok: false, error: 'Không phải file PDF.' };
 
-  const scale = Number.isFinite(opts.scale) && opts.scale > 0 ? opts.scale : DEFAULT_SCALE;
-  const cacheLimit = Number.isFinite(opts.pageCacheLimit) && opts.pageCacheLimit > 0
-    ? Math.floor(opts.pageCacheLimit)
-    : DEFAULT_PAGE_CACHE_LIMIT;
+  const { scale, pageCacheLimit } = normalizePdfSessionOptions(opts);
 
   const sessionId = crypto.randomBytes(12).toString('hex');
 
@@ -231,9 +311,19 @@ async function openSession(pdfPath, opts = {}) {
   }
 
   const numPages = Number(workerResult.numPages) || 0;
+  if (numPages > MAX_PDF_PAGES) {
+    workerCall({ type: 'closeSession', sessionId }).catch(() => {});
+    return { ok: false, error: 'Số trang PDF vượt quá giới hạn cho phép.' };
+  }
   const title = path.basename(resolved, path.extname(resolved)) || 'PDF';
   const fileNames = [];
   for (let i = 1; i <= numPages; i++) fileNames.push(pageFileName(i));
+
+  while (SESSIONS.size >= MAX_OPEN_SESSIONS) {
+    const oldestId = SESSIONS.keys().next().value;
+    if (!oldestId) break;
+    closeSession(oldestId);
+  }
 
   SESSIONS.set(sessionId, {
     sessionId,
@@ -243,7 +333,7 @@ async function openSession(pdfPath, opts = {}) {
     title,
     fileNames,
     cache: new Map(),
-    cacheLimit,
+    cacheLimit: pageCacheLimit,
     renderQueue: [],
     draining: false,
   });
@@ -270,6 +360,7 @@ async function openSession(pdfPath, opts = {}) {
 }
 
 function getSession(sessionId) {
+  if (typeof sessionId !== 'string' || !sessionId) return null;
   return SESSIONS.get(sessionId) || null;
 }
 
@@ -315,18 +406,73 @@ async function materializeChapter(sessionId, folderBasename, destDir) {
   if (fb !== PDF_PAGES_FOLDER) {
     return { ok: false, error: 'Chương không tồn tại trong PDF.' };
   }
-  const dir = String(destDir || '').trim();
-  if (!dir) return { ok: false, error: 'Thiếu thư mục đích.' };
+  if (typeof destDir !== 'string' || !destDir.trim() || CONTROL_CHAR_RE.test(destDir)) {
+    return { ok: false, error: 'Thư mục đích không hợp lệ.' };
+  }
+  const resolvedDir = path.resolve(destDir.trim());
   try {
-    await fs.promises.mkdir(dir, { recursive: true });
+    if (hasUnsafeParentDir(resolvedDir)) {
+      return { ok: false, error: 'Thư mục đích đi qua symlink không hợp lệ.' };
+    }
+    try {
+      const dirSt = await fs.promises.lstat(resolvedDir);
+      if (dirSt.isSymbolicLink() || !dirSt.isDirectory()) {
+        return { ok: false, error: 'Thư mục đích là symlink không hợp lệ.' };
+      }
+    } catch (statErr) {
+      if (statErr && statErr.code !== 'ENOENT') throw statErr;
+    }
+    await fs.promises.mkdir(resolvedDir, { recursive: true });
+    const postDirSt = await fs.promises.lstat(resolvedDir);
+    if (postDirSt.isSymbolicLink() || !postDirSt.isDirectory() || hasUnsafeParentDir(resolvedDir)) {
+      return { ok: false, error: 'Thư mục đích là symlink không hợp lệ.' };
+    }
     const written = [];
     for (let i = 1; i <= session.numPages; i++) {
+      if (!SESSIONS.has(sessionId)) {
+        return { ok: false, error: 'Phiên PDF đã đóng.' };
+      }
       const buffer = await workerRenderPage(sessionId, i);
       const fname = pageFileName(i);
-      await fs.promises.writeFile(path.join(dir, fname), buffer);
+      const outPath = path.join(resolvedDir, fname);
+      try {
+        const outSt = await fs.promises.lstat(outPath);
+        if (outSt.isSymbolicLink()) {
+          throw new Error(`Refusing to overwrite symlink: ${fname}`);
+        }
+      } catch (outErr) {
+        if (outErr && outErr.code !== 'ENOENT') throw outErr;
+      }
+      const tmpPath = `${outPath}.part-${process.pid}-${Date.now()}-${crypto.randomBytes(6).toString('hex')}`;
+      let tmpCreated = false;
+      try {
+        await fs.promises.writeFile(tmpPath, buffer, { flag: 'wx', mode: 0o600 });
+        tmpCreated = true;
+        if (hasUnsafeParentDir(outPath)) {
+          throw new Error('Thư mục đích là symlink không hợp lệ.');
+        }
+        const dirStPreRename = await fs.promises.lstat(resolvedDir);
+        if (dirStPreRename.isSymbolicLink() || !dirStPreRename.isDirectory()) {
+          throw new Error('Thư mục đích là symlink không hợp lệ.');
+        }
+        try {
+          const outStPreRename = await fs.promises.lstat(outPath);
+          if (outStPreRename.isSymbolicLink()) {
+            throw new Error(`Refusing to overwrite symlink: ${fname}`);
+          }
+        } catch (outErr2) {
+          if (outErr2 && outErr2.code !== 'ENOENT') throw outErr2;
+        }
+        await fs.promises.rename(tmpPath, outPath);
+      } catch (writeErr) {
+        if (tmpCreated && !isSymlinkSync(tmpPath)) {
+          try { await fs.promises.rm(tmpPath, { force: true }); } catch {}
+        }
+        throw writeErr;
+      }
       written.push(fname);
     }
-    return { ok: true, dir, files: written };
+    return { ok: true, dir: resolvedDir, files: written };
   } catch (e) {
     return { ok: false, error: String(e?.message || e) };
   }
@@ -351,11 +497,26 @@ function closeAllSessions() {
   for (const id of [...SESSIONS.keys()]) {
     closeSession(id);
   }
+  if (pdfWorker) {
+    const w = pdfWorker;
+    pdfWorker = null;
+    workerPending.clear();
+    try {
+      w.terminate().catch(() => {});
+    } catch {
+      /* */
+    }
+  }
 }
 
 module.exports = {
   SESSION_URI_PREFIX,
   PDF_PAGES_FOLDER,
+  MAX_PDF_PAGES,
+  MAX_OPEN_SESSIONS,
+  MAX_RENDER_QUEUE,
+  WORKER_CALL_TIMEOUT_MS,
+  normalizePdfSessionOptions,
   isSessionUri,
   sessionIdFromUri,
   sessionUri,

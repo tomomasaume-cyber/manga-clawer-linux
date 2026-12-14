@@ -3,6 +3,14 @@
 const fs = require('fs');
 const path = require('path');
 
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const SAFE_ASSET_DIR_RE = /^[a-z0-9._-]+$/i;
+
+function isInsideRoot(rootDir, targetPath) {
+  const rel = path.relative(rootDir, targetPath);
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
 /**
  * Build a pdfjs "factory URL" (cMapUrl / standardFontDataUrl / wasmUrl / iccUrl)
  * from a filesystem directory.
@@ -27,9 +35,13 @@ const path = require('path');
  * @returns {string} same path with '/' separators and a guaranteed trailing '/'
  */
 function toPdfjsFactoryUrl(dirPath) {
-  const raw = String(dirPath || '');
-  if (!raw) return raw;
-  const withTrailingSlash = raw.endsWith('/') || raw.endsWith('\\') ? raw : `${raw}/`;
+  if (dirPath === undefined || dirPath === null || dirPath === '') {
+    return '';
+  }
+  if (typeof dirPath !== 'string' || CONTROL_CHAR_RE.test(dirPath)) {
+    throw new Error('Invalid pdfjs factory directory path');
+  }
+  const withTrailingSlash = dirPath.endsWith('/') || dirPath.endsWith('\\') ? dirPath : `${dirPath}/`;
   return withTrailingSlash.replace(/\\/g, '/');
 }
 
@@ -46,8 +58,15 @@ function toPdfjsFactoryUrl(dirPath) {
  * @returns {string} absolute filesystem path of that folder
  */
 function pdfjsAssetDir(name) {
+  if (typeof name !== 'string' || !SAFE_ASSET_DIR_RE.test(name) || name === '.' || name === '..') {
+    throw new Error('Invalid pdfjs asset directory name');
+  }
   const packageRoot = path.dirname(require.resolve('pdfjs-dist/package.json'));
-  return path.join(packageRoot, name);
+  const target = path.resolve(packageRoot, name);
+  if (!isInsideRoot(packageRoot, target)) {
+    throw new Error('Invalid pdfjs asset directory path');
+  }
+  return target;
 }
 
 /**
@@ -66,10 +85,20 @@ function getPdfjsFactoryParams() {
     wasmUrl: 'wasm',
     iccUrl: 'iccs',
   };
+  let realPackageRoot = '';
+  try {
+    realPackageRoot = fs.realpathSync(path.dirname(require.resolve('pdfjs-dist/package.json')));
+  } catch {
+    return params;
+  }
+
   for (const [param, folder] of Object.entries(folders)) {
     try {
       const dir = pdfjsAssetDir(folder);
-      if (fs.existsSync(dir)) {
+      const st = fs.lstatSync(dir);
+      if (st.isSymbolicLink() || !st.isDirectory()) continue;
+      const realDir = fs.realpathSync(dir);
+      if (isInsideRoot(realPackageRoot, realDir)) {
         params[param] = toPdfjsFactoryUrl(dir);
       }
     } catch {

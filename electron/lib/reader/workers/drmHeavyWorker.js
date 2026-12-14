@@ -10,6 +10,33 @@ const Jimp = require('jimp');
 
 const COMIC_GRID = 4;
 const COMIC_MULTIPLE = 8;
+const MAX_IMAGE_BYTES = 50 * 1024 * 1024;
+const MAX_IMAGE_DIM = 16384;
+const MAX_IMAGE_PIXELS = 67_108_864;
+const MAX_STRIP_SEGMENTS = 1000;
+
+function validateImageInput(buf) {
+  if (!Buffer.isBuffer(buf) && !(buf instanceof Uint8Array)) {
+    throw new Error('Invalid DRM image buffer');
+  }
+  if (buf.byteLength <= 0 || buf.byteLength > MAX_IMAGE_BYTES) {
+    throw new Error('Invalid or oversized DRM image buffer');
+  }
+}
+
+function validateDecodedDims(width, height) {
+  if (
+    !Number.isFinite(width) ||
+    !Number.isFinite(height) ||
+    width <= 0 ||
+    height <= 0 ||
+    width > MAX_IMAGE_DIM ||
+    height > MAX_IMAGE_DIM ||
+    width * height > MAX_IMAGE_PIXELS
+  ) {
+    throw new Error('Invalid or oversized decoded DRM image dimensions');
+  }
+}
 
 /**
  * XOR-strip descrambling (Cuu Truyện / Minotruyen).
@@ -17,20 +44,30 @@ const COMIC_MULTIPLE = 8;
  * @param {string} drmPlain decrypted DRM plaintext
  */
 async function stripDescrambleToJpeg(scrambledBuffer, drmPlain) {
+  validateImageInput(scrambledBuffer);
+  if (typeof drmPlain !== 'string' || drmPlain.length > 100_000) {
+    throw new Error('Invalid drmPlain payload');
+  }
   const scrambled = await Jimp.read(scrambledBuffer);
   const width = scrambled.getWidth();
   const height = scrambled.getHeight();
+  validateDecodedDims(width, height);
   const output = await new Promise((resolve, reject) => {
     new Jimp(width, height, 0xffffffff, (err, img) => (err ? reject(err) : resolve(img)));
   });
   const normalized = drmPlain.replace(/~/g, '|');
   const segments = normalized.split('|');
+  const maxSegIdx = Math.min(segments.length, MAX_STRIP_SEGMENTS + 1);
   let sy = 0;
-  for (let i = 1; i < segments.length; i++) {
+  for (let i = 1; i < maxSegIdx; i++) {
+    if (sy >= height) break;
     const parts = segments[i].split('-', 2);
     if (parts.length !== 2) continue;
     const dy = parseInt(parts[0], 10);
     let stripHeight = parseInt(parts[1], 10);
+    if (!Number.isInteger(dy) || dy < 0 || dy >= height || !Number.isInteger(stripHeight) || stripHeight <= 0) {
+      continue;
+    }
     if (sy + stripHeight > height) stripHeight = height - sy;
     if (dy + stripHeight > height) stripHeight = height - dy;
     if (stripHeight <= 0) continue;
@@ -45,13 +82,19 @@ async function stripDescrambleToJpeg(scrambledBuffer, drmPlain) {
  * @param {Buffer} scrambledBuf
  */
 async function comicDaysGridToJpeg(scrambledBuf) {
+  validateImageInput(scrambledBuf);
   const scrambled = await Jimp.read(scrambledBuf);
   const width = scrambled.bitmap.width;
   const height = scrambled.bitmap.height;
+  validateDecodedDims(width, height);
   const cellW =
     Math.floor(width / (COMIC_GRID * COMIC_MULTIPLE)) * COMIC_MULTIPLE;
   const cellH =
     Math.floor(height / (COMIC_GRID * COMIC_MULTIPLE)) * COMIC_MULTIPLE;
+
+  if (cellW <= 0 || cellH <= 0) {
+    return scrambled.getBufferAsync(Jimp.MIME_JPEG);
+  }
 
   const tiles = [];
   for (let col = 0; col < COMIC_GRID; col++) {
@@ -76,32 +119,59 @@ async function comicDaysGridToJpeg(scrambledBuf) {
 /** One task finishing before the next keeps Jimp-safe use per worker isolate. */
 let chain = Promise.resolve();
 
-parentPort.on('message', (task) => {
-  chain = chain.then(async () => {
-    const id = task.id;
-    try {
-      let jpeg;
-      const buf = Buffer.isBuffer(task.image)
-        ? task.image
-        : Buffer.from(task.image);
-      if (task.kind === 'strip') {
-        jpeg = await stripDescrambleToJpeg(buf, task.drmPlain);
-      } else if (task.kind === 'comicDaysGrid') {
-        jpeg = await comicDaysGridToJpeg(buf);
-      } else {
-        throw new Error(`Unknown DRM kind: ${task.kind}`);
+async function handleTask(task, port = parentPort) {
+  if (!task || typeof task !== 'object' || !port) return;
+  const id = task.id;
+  try {
+    let jpeg;
+    let buf;
+    if (Buffer.isBuffer(task.image) || task.image instanceof Uint8Array) {
+      buf = Buffer.isBuffer(task.image) ? task.image : Buffer.from(task.image);
+    } else if (task.image instanceof ArrayBuffer) {
+      if (task.image.byteLength > MAX_IMAGE_BYTES) {
+        throw new Error('Invalid or oversized DRM image buffer');
       }
-      try {
-        parentPort.postMessage({ id, ok: true, jpeg }, [jpeg.buffer]);
-      } catch {
-        parentPort.postMessage({ id, ok: true, jpeg });
-      }
-    } catch (err) {
-      parentPort.postMessage({
-        id: task.id,
-        ok: false,
-        error: err && err.message ? err.message : String(err),
-      });
+      buf = Buffer.from(task.image);
+    } else {
+      throw new Error('Invalid DRM image buffer');
     }
+    if (task.kind === 'strip') {
+      jpeg = await stripDescrambleToJpeg(buf, task.drmPlain);
+    } else if (task.kind === 'comicDaysGrid') {
+      jpeg = await comicDaysGridToJpeg(buf);
+    } else {
+      throw new Error(`Unknown DRM kind: ${task.kind}`);
+    }
+    try {
+      if (jpeg && jpeg.buffer && jpeg.byteOffset === 0 && jpeg.byteLength === jpeg.buffer.byteLength) {
+        port.postMessage({ id, ok: true, jpeg }, [jpeg.buffer]);
+      } else {
+        port.postMessage({ id, ok: true, jpeg });
+      }
+    } catch {
+      port.postMessage({ id, ok: true, jpeg });
+    }
+  } catch (err) {
+    port.postMessage({
+      id: task.id,
+      ok: false,
+      error: err && err.message ? err.message : String(err),
+    });
+  }
+}
+
+if (parentPort) {
+  parentPort.on('message', (task) => {
+    chain = chain.then(() => handleTask(task, parentPort)).catch(() => {});
   });
-});
+}
+
+module.exports = {
+  stripDescrambleToJpeg,
+  comicDaysGridToJpeg,
+  handleTask,
+  MAX_IMAGE_BYTES,
+  MAX_IMAGE_DIM,
+  MAX_IMAGE_PIXELS,
+  MAX_STRIP_SEGMENTS,
+};

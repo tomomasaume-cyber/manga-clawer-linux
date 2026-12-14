@@ -1,3 +1,5 @@
+'use strict';
+
 const fs = require('fs');
 const path = require('path');
 const { resolveMangaDir, resolveChapterDir } = require('../download/connector/connectorPathUtils');
@@ -11,6 +13,31 @@ const {
 } = require('../reader/loaders/loadOfflineMangaFromDisk');
 
 const DB_FILENAME = 'download_db.json';
+const MAX_DB_FILE_BYTES = 20 * 1024 * 1024;
+const MAX_CHAPTERS_SCAN = 20_000;
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+const DANGEROUS_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function isSafeInputString(val) {
+  return typeof val === 'string' && !CONTROL_CHAR_RE.test(val) && val.trim().length > 0;
+}
+
+function isSafeChildPath(rootDir, relPath) {
+  if (!isSafeInputString(relPath) || path.isAbsolute(relPath)) return false;
+  const resolvedRoot = path.resolve(rootDir);
+  const resolvedChild = path.resolve(resolvedRoot, relPath);
+  const rel = path.relative(resolvedRoot, resolvedChild);
+  return Boolean(rel && rel !== '.' && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
+
+function isSafeRegularDirSync(dirPath) {
+  try {
+    const st = fs.lstatSync(dirPath);
+    return !st.isSymbolicLink() && st.isDirectory();
+  } catch {
+    return false;
+  }
+}
 
 function dirHasImages(chapterDir) {
   return chapterDirHasNonEmptyImages(chapterDir);
@@ -19,28 +46,31 @@ function dirHasImages(chapterDir) {
 function flatChapterHasImages(mangaDir, chapterTitle, chapterFolderFormat) {
   const prefix = getFlatChapterImageNamePrefix(chapterTitle, chapterFolderFormat);
   if (!prefix) return false;
-  let names;
+  let entries;
   try {
-    names = fs.readdirSync(mangaDir);
+    entries = fs.readdirSync(mangaDir, { withFileTypes: true });
   } catch {
     return false;
   }
-  return names.some((name) => {
-    if (!name.startsWith(prefix)) return false;
-    return IMAGE_EXT.has(path.extname(name).toLowerCase());
+  return entries.some((entry) => {
+    if (!entry.isFile() || entry.isSymbolicLink()) return false;
+    if (!entry.name.startsWith(prefix)) return false;
+    return IMAGE_EXT.has(path.extname(entry.name).toLowerCase());
   });
 }
 
 function filterChaptersWithFlatLayoutNoDb(baseSaveDir, mangaTitle, chapters, chapterFolderFormat) {
-  const base = String(baseSaveDir || '').trim();
-  const mt = String(mangaTitle || '').trim();
-  if (!base || !mt || !Array.isArray(chapters)) return [];
+  if (!isSafeInputString(baseSaveDir) || !isSafeInputString(mangaTitle) || !Array.isArray(chapters)) return [];
+  const base = baseSaveDir.trim();
+  const mt = mangaTitle.trim();
+  if (!isSafeRegularDirSync(base)) return [];
 
   const mangaDir = resolveMangaDir(base, mt);
-  if (!fs.existsSync(mangaDir)) return [];
+  if (!isSafeRegularDirSync(mangaDir)) return [];
 
   const out = [];
-  for (const ch of chapters) {
+  const boundedChapters = chapters.slice(0, MAX_CHAPTERS_SCAN);
+  for (const ch of boundedChapters) {
     if (!ch || typeof ch !== 'object') continue;
     const ct = String(ch.title || '').trim();
     if (!ct || !flatChapterHasImages(mangaDir, ct, chapterFolderFormat)) continue;
@@ -58,22 +88,23 @@ function filterChaptersWithFlatLayoutNoDb(baseSaveDir, mangaTitle, chapters, cha
  * @returns {Array<{ url: string, title: string, folderBasename?: string }>}
  */
 function filterChaptersWithLocalImagesNoDb(baseSaveDir, mangaTitle, chapters, chapterFolderFormat) {
-  const base = String(baseSaveDir || '').trim();
-  const mt = String(mangaTitle || '').trim();
-  if (!base || !mt || !Array.isArray(chapters)) return [];
+  if (!isSafeInputString(baseSaveDir) || !isSafeInputString(mangaTitle) || !Array.isArray(chapters)) return [];
+  const base = baseSaveDir.trim();
+  const mt = mangaTitle.trim();
+  if (!isSafeRegularDirSync(base)) return [];
 
   if (isFlatChapterLayout(chapterFolderFormat)) {
     return filterChaptersWithFlatLayoutNoDb(base, mt, chapters, chapterFolderFormat);
   }
 
   const mangaDir = resolveMangaDir(base, mt);
-  if (!fs.existsSync(mangaDir)) return [];
+  if (!isSafeRegularDirSync(mangaDir)) return [];
 
   const scanned = scanChaptersFromImageFoldersOnly(mangaDir);
   const unusedFolders = new Set(scanned.map((c) => c.folderBasename).filter(Boolean));
   if (unusedFolders.size === 0) return [];
 
-  const listChapters = chapters.filter((c) => c && typeof c === 'object');
+  const listChapters = chapters.slice(0, MAX_CHAPTERS_SCAN).filter((c) => c && typeof c === 'object');
   const usedIndex = new Set();
   const out = [];
 
@@ -90,9 +121,9 @@ function filterChaptersWithLocalImagesNoDb(baseSaveDir, mangaTitle, chapters, ch
     const fb = path.basename(chapterDir);
     const relPath = path.relative(mangaDir, chapterDir).replace(/\\/g, '/');
     const matchedFolder = unusedFolders.has(relPath) ? relPath : unusedFolders.has(fb) ? fb : null;
-    if (!matchedFolder) continue;
+    if (!matchedFolder || !isSafeChildPath(mangaDir, matchedFolder)) continue;
     const candidateDir = path.join(mangaDir, matchedFolder);
-    if (!dirHasImages(candidateDir)) continue;
+    if (!isSafeRegularDirSync(candidateDir) || !dirHasImages(candidateDir)) continue;
     unusedFolders.delete(matchedFolder);
     usedIndex.add(i);
     const row = { url: ch.url, title: ch.title, folderBasename: matchedFolder };
@@ -181,29 +212,41 @@ function sortByChapterNumber(rows) {
  * @returns {Array<{ url: string, title: string, folderBasename?: string }>}
  */
 function filterChaptersWithLocalImages(baseSaveDir, mangaTitle, chapters, chapterFolderFormat) {
-  const base = String(baseSaveDir || '').trim();
-  const mt = String(mangaTitle || '').trim();
-  if (!base || !mt || !Array.isArray(chapters)) return [];
+  if (!isSafeInputString(baseSaveDir) || !isSafeInputString(mangaTitle) || !Array.isArray(chapters)) return [];
+  const base = baseSaveDir.trim();
+  const mt = mangaTitle.trim();
+  if (!isSafeRegularDirSync(base)) return [];
 
   const mangaDir = resolveMangaDir(base, mt);
+  if (!isSafeRegularDirSync(mangaDir)) return [];
   const fmt = chapterFolderFormat || {};
 
   const dbFile = path.join(mangaDir, DB_FILENAME);
   let parsed;
   let record = {};
-  if (fs.existsSync(dbFile)) {
-    try {
+  try {
+    const st = fs.lstatSync(dbFile);
+    if (!st.isSymbolicLink() && st.isFile() && st.size <= MAX_DB_FILE_BYTES) {
       parsed = JSON.parse(fs.readFileSync(dbFile, 'utf8'));
-      record = parsed.chapters && typeof parsed.chapters === 'object' ? parsed.chapters : {};
-    } catch {
-      record = {};
+      record =
+        parsed &&
+        typeof parsed === 'object' &&
+        !Array.isArray(parsed) &&
+        parsed.chapters &&
+        typeof parsed.chapters === 'object' &&
+        !Array.isArray(parsed.chapters)
+          ? parsed.chapters
+          : {};
     }
+  } catch {
+    record = {};
   }
 
   /** @type {Array<{ key: string, entry: object }>} */
   const completed = [];
   for (const [key, entry] of Object.entries(record)) {
-    if (!entry || entry.status !== 'completed') continue;
+    if (DANGEROUS_KEYS.has(key)) continue;
+    if (!entry || typeof entry !== 'object' || entry.status !== 'completed') continue;
     completed.push({ key: String(key), entry });
   }
 
@@ -212,7 +255,7 @@ function filterChaptersWithLocalImages(baseSaveDir, mangaTitle, chapters, chapte
     return filterChaptersWithLocalImagesNoDb(base, mt, chapters, fmt);
   }
 
-  const listChapters = chapters.filter((c) => c && typeof c === 'object');
+  const listChapters = chapters.slice(0, MAX_CHAPTERS_SCAN).filter((c) => c && typeof c === 'object');
   const usedListIndex = new Set();
   const out = [];
 
@@ -283,20 +326,24 @@ function filterChaptersWithLocalImages(baseSaveDir, mangaTitle, chapters, chapte
  * @returns {Array<{ url: string, title: string, folderBasename?: string }>}
  */
 function filterChaptersWithLocalImagesAbsolute(absoluteMangaDir, chapters) {
-  const mangaDir = path.resolve(String(absoluteMangaDir || '').trim());
-  if (!mangaDir || !fs.existsSync(mangaDir)) return [];
+  if (!isSafeInputString(absoluteMangaDir)) return [];
+  const mangaDir = path.resolve(absoluteMangaDir.trim());
+  if (!isSafeRegularDirSync(mangaDir)) return [];
   if (!Array.isArray(chapters) || chapters.length === 0) return [];
 
+  const boundedChapters = chapters.slice(0, MAX_CHAPTERS_SCAN);
+
   // Nếu chapters đã có folderBasename (từ loadOfflineMangaAtResolvedDir), dùng trực tiếp
-  const withFolder = chapters.filter(
-    (c) => c && typeof c === 'object' && String(c.folderBasename || '').trim()
+  const withFolder = boundedChapters.filter(
+    (c) => c && typeof c === 'object' && isSafeInputString(c.folderBasename)
   );
   if (withFolder.length > 0) {
     const out = [];
     for (const ch of withFolder) {
       const fb = String(ch.folderBasename).trim();
+      if (!isSafeChildPath(mangaDir, fb)) continue;
       const chapterDir = path.join(mangaDir, fb);
-      if (chapterDirHasNonEmptyImages(chapterDir)) {
+      if (isSafeRegularDirSync(chapterDir) && chapterDirHasNonEmptyImages(chapterDir)) {
         out.push({ url: ch.url, title: ch.title, folderBasename: fb });
       }
     }
@@ -308,7 +355,7 @@ function filterChaptersWithLocalImagesAbsolute(absoluteMangaDir, chapters) {
   if (scanned.length === 0) return [];
 
   // Nếu chapters có url offline: (từ scanChaptersFromImageFoldersOnly), trả về trực tiếp
-  const allOffline = chapters.every((c) => String(c?.url || '').startsWith('offline:'));
+  const allOffline = boundedChapters.every((c) => String(c?.url || '').startsWith('offline:'));
   if (allOffline) {
     return sortByChapterNumber(
       scanned.map((c) => ({ url: c.url, title: c.title, folderBasename: c.folderBasename }))
@@ -318,7 +365,7 @@ function filterChaptersWithLocalImagesAbsolute(absoluteMangaDir, chapters) {
   // Khớp chapters với scanned folders theo title
   const unusedFolders = new Set(scanned.map((c) => c.folderBasename));
   const out = [];
-  for (const ch of chapters) {
+  for (const ch of boundedChapters) {
     if (!ch || typeof ch !== 'object') continue;
     const key = formatChapterTitle(ch.title) || String(ch.title || '').trim();
     const cands = [...unusedFolders];
@@ -337,4 +384,6 @@ module.exports = {
   filterChaptersWithLocalImages,
   filterChaptersWithLocalImagesNoDb,
   filterChaptersWithLocalImagesAbsolute,
+  MAX_DB_FILE_BYTES,
+  MAX_CHAPTERS_SCAN,
 };

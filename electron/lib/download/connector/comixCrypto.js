@@ -7,22 +7,76 @@
 
 const ak = require('./comixCryptoCore');
 
+const MAX_API_PATH_LENGTH = 8192;
+const MAX_ENC_PAYLOAD_LENGTH = 16 * 1024 * 1024;
+const MAX_QUERY_DEPTH = 10;
+const MAX_QUERY_ENTRIES = 512;
+const DANGEROUS_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const PATH_TRAVERSAL_RE = /(?:^|\/)\.\.(?:\/|$)/;
+const SAFE_EXT_RE = /^[a-z0-9]{1,8}$/;
+
+function resolveAkHelper() {
+  return (
+    (typeof __comixAk !== 'undefined' && __comixAk) ||
+    (typeof globalThis !== 'undefined' && globalThis.__comixAk) ||
+    (typeof window !== 'undefined' && window.__comixAk) ||
+    (typeof ak !== 'undefined' ? ak : null)
+  );
+}
+
+function isSafeHttpUrl(rawUrl) {
+  if (typeof rawUrl !== 'string') return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || CONTROL_CHAR_RE.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function validateApiOrigin(origin) {
+  const rawOrigin = origin == null || origin === '' ? COMIX_API_ORIGIN : String(origin).trim();
+  if (!rawOrigin || CONTROL_CHAR_RE.test(rawOrigin)) {
+    throw new Error('Invalid Comix API origin');
+  }
+  let parsed;
+  try {
+    parsed = new URL(rawOrigin);
+  } catch {
+    throw new Error('Invalid Comix API origin');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('Invalid Comix API origin');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('Invalid Comix API origin');
+  }
+  return parsed.origin;
+}
+
 /**
  * Sign an API path for the `_` query token (GET /api/v1/...).
  * @param {string} apiPath e.g. "/chapters/10805545"
  * @returns {string}
  */
 function signComixApiPath(apiPath) {
-  let cleanPath = String(apiPath || '')
+  const rawPath = String(apiPath || '');
+  if (rawPath.length > MAX_API_PATH_LENGTH || CONTROL_CHAR_RE.test(rawPath)) {
+    throw new Error('Invalid Comix API path');
+  }
+  let cleanPath = rawPath
     .replace(/^https?:\/\/[^/]+/i, '')
     .replace(/^\/api\/v1/i, '');
   if (!cleanPath.startsWith('/')) cleanPath = '/' + cleanPath;
-  const akHelper =
-    (typeof __comixAk !== 'undefined' && __comixAk) ||
-    (typeof globalThis !== 'undefined' && globalThis.__comixAk) ||
-    (typeof window !== 'undefined' && window.__comixAk) ||
-    (typeof ak !== 'undefined' ? ak : null);
-  const signFn = akHelper && (typeof akHelper.ho === 'function' ? akHelper.ho : akHelper.lG);
+  const akHelper = resolveAkHelper();
+  const signFn = akHelper
+    ? (typeof akHelper.ho === 'function' ? akHelper.ho : (typeof akHelper.lG === 'function' ? akHelper.lG : null))
+    : null;
   if (!signFn) {
     throw new Error('Comix crypto signing helper is not available');
   }
@@ -36,31 +90,40 @@ function signComixApiPath(apiPath) {
  */
 function decryptComixEncPayload(encPayload) {
   if (!encPayload || typeof encPayload !== 'string') return '';
-  const akHelper =
-    (typeof __comixAk !== 'undefined' && __comixAk) ||
-    (typeof globalThis !== 'undefined' && globalThis.__comixAk) ||
-    (typeof window !== 'undefined' && window.__comixAk) ||
-    (typeof ak !== 'undefined' ? ak : null);
-  const decFn = akHelper && (typeof akHelper.vQ === 'function' ? akHelper.vQ : akHelper.eB);
+  if (encPayload.length > MAX_ENC_PAYLOAD_LENGTH) {
+    throw new Error('Encrypted payload exceeds maximum allowed size');
+  }
+  const akHelper = resolveAkHelper();
+  const decFn = akHelper
+    ? (typeof akHelper.vQ === 'function' ? akHelper.vQ : (typeof akHelper.eB === 'function' ? akHelper.eB : null))
+    : null;
   if (!decFn) {
     throw new Error('Comix crypto decryption helper is not available');
   }
   return decFn(encPayload);
 }
 
-const TITLE_SLUG_RE = /\/title\/([^/]+)/;
+const TITLE_SLUG_RE = /\/title\/([^/?#]+)/;
 const COMIX_API_ORIGIN = 'https://comix.to';
 
 function extractComixTitleSlug(url) {
-  const match = String(url || '').match(TITLE_SLUG_RE);
+  const text = String(url || '');
+  if (CONTROL_CHAR_RE.test(text)) return null;
+  const match = text.match(TITLE_SLUG_RE);
   if (!match) return null;
-  return match[1].split('/')[0];
+  const slug = match[1].trim();
+  if (!slug || slug === '.' || slug === '..') return null;
+  return slug;
 }
 
 function extractComixMangaIdFromSlug(titleSlug) {
   if (!titleSlug) return null;
-  const dash = String(titleSlug).indexOf('-');
-  return dash > 0 ? String(titleSlug).substring(0, dash) : String(titleSlug);
+  const untrimmed = String(titleSlug);
+  if (CONTROL_CHAR_RE.test(untrimmed)) return null;
+  const raw = untrimmed.trim();
+  if (!raw || raw === '.' || raw === '..') return null;
+  const dash = raw.indexOf('-');
+  return dash > 0 ? raw.substring(0, dash) : raw;
 }
 
 /**
@@ -71,7 +134,11 @@ function extractComixMangaIdFromSlug(titleSlug) {
  * @returns {string}
  */
 function extractComixChapterId(chapterUrl) {
-  const text = String(chapterUrl || '').trim().replace(/\/+$/, '');
+  const untrimmed = String(chapterUrl || '');
+  if (!untrimmed || CONTROL_CHAR_RE.test(untrimmed)) return '';
+  const raw = untrimmed.trim();
+  if (!raw) return '';
+  const text = raw.split(/[?#]/)[0].replace(/\/+$/, '');
   const parts = text.split('/').filter(Boolean);
   const title_idx = parts.findIndex((part) => part === 'title');
   if (title_idx < 0) return '';
@@ -83,22 +150,33 @@ function extractComixChapterId(chapterUrl) {
 
 function serializeComixQuery(params) {
   const parts = [];
-  function pushParam(prefix, val) {
-    if (val == null) return;
+  const seen = new WeakSet();
+  let count = 0;
+  function pushParam(prefix, val, depth) {
+    if (val == null || depth > MAX_QUERY_DEPTH || count >= MAX_QUERY_ENTRIES) return;
     if (Array.isArray(val)) {
-      val.forEach((item, idx) => pushParam(`${prefix}[${idx}]`, item));
+      if (seen.has(val)) return;
+      seen.add(val);
+      val.forEach((item, idx) => pushParam(`${prefix}[${idx}]`, item, depth + 1));
     } else if (typeof val === 'object') {
-      const keys = Object.keys(val).sort();
+      if (seen.has(val)) return;
+      seen.add(val);
+      const keys = Object.keys(val).filter((k) => !DANGEROUS_KEYS.has(k)).sort();
       for (const k of keys) {
-        pushParam(prefix ? `${prefix}[${k}]` : k, val[k]);
+        pushParam(prefix ? `${prefix}[${k}]` : k, val[k], depth + 1);
       }
     } else {
+      count += 1;
       parts.push(`${prefix}=${val}`);
     }
   }
-  const topKeys = Object.keys(params || {}).filter((k) => k !== '_').sort();
+  if (!params || typeof params !== 'object') return '';
+  seen.add(params);
+  const topKeys = Object.keys(params)
+    .filter((k) => k !== '_' && !DANGEROUS_KEYS.has(k))
+    .sort();
   for (const k of topKeys) {
-    pushParam(k, params[k]);
+    pushParam(k, params[k], 0);
   }
   return parts.join('&');
 }
@@ -112,50 +190,89 @@ function serializeComixQuery(params) {
  * @returns {string}
  */
 function buildComixSignedApiUrl(apiPath, query = {}, origin = 'https://comix.to') {
-  let path_only = String(apiPath || '')
+  const rawPath = String(apiPath || '');
+  if (rawPath.length > MAX_API_PATH_LENGTH || CONTROL_CHAR_RE.test(rawPath)) {
+    throw new Error('Invalid Comix API path');
+  }
+  let path_only = rawPath
     .replace(/^https?:\/\/[^/]+/i, '')
     .replace(/^\/api\/v1/i, '');
   if (!path_only.startsWith('/')) path_only = '/' + path_only;
 
   let base_path = path_only;
-  let combined_query = { ...query };
-  if (path_only.includes('?')) {
-    const [p, qs] = path_only.split('?');
-    base_path = p;
+  const combined_query = Object.create(null);
+  if (query && typeof query === 'object' && !Array.isArray(query)) {
+    for (const k of Object.keys(query)) {
+      if (k === '_' || DANGEROUS_KEYS.has(k)) continue;
+      combined_query[k] = query[k];
+    }
+  }
+  const qIdx = path_only.indexOf('?');
+  if (qIdx >= 0) {
+    base_path = path_only.slice(0, qIdx);
+    const qs = path_only.slice(qIdx + 1);
     const search_params = new URLSearchParams(qs);
     for (const [k, v] of search_params.entries()) {
-      if (combined_query[k] === undefined) {
+      if (k === '_' || DANGEROUS_KEYS.has(k)) continue;
+      if (!Object.prototype.hasOwnProperty.call(combined_query, k)) {
         combined_query[k] = v;
       }
     }
   }
 
+  if (PATH_TRAVERSAL_RE.test(base_path)) {
+    throw new Error('Invalid Comix API path');
+  }
+
+  const base_origin = validateApiOrigin(origin);
   const sign_qs = serializeComixQuery(combined_query);
   const sign_path = sign_qs ? `${base_path}?${sign_qs}` : base_path;
   const token = signComixApiPath(sign_path);
 
   const request_parts = [];
-  function pushRequest(prefix, val) {
-    if (val == null) return;
+  const seen = new WeakSet();
+  let count = 0;
+  function pushRequest(prefix, val, depth) {
+    if (val == null || depth > MAX_QUERY_DEPTH || count >= MAX_QUERY_ENTRIES) return;
     if (Array.isArray(val)) {
-      val.forEach((item, idx) => pushRequest(`${prefix}[${idx}]`, item));
+      if (seen.has(val)) return;
+      seen.add(val);
+      val.forEach((item, idx) => pushRequest(`${prefix}[${idx}]`, item, depth + 1));
     } else if (typeof val === 'object') {
-      const keys = Object.keys(val).sort();
+      if (seen.has(val)) return;
+      seen.add(val);
+      const keys = Object.keys(val).filter((k) => !DANGEROUS_KEYS.has(k)).sort();
       for (const k of keys) {
-        pushRequest(prefix ? `${prefix}[${k}]` : k, val[k]);
+        pushRequest(prefix ? `${prefix}[${k}]` : k, val[k], depth + 1);
       }
     } else {
+      count += 1;
       request_parts.push(`${encodeURIComponent(prefix)}=${encodeURIComponent(val)}`);
     }
   }
-  const topKeys = Object.keys(combined_query).filter((k) => k !== '_').sort();
+  const topKeys = Object.keys(combined_query)
+    .filter((k) => k !== '_' && !DANGEROUS_KEYS.has(k))
+    .sort();
   for (const k of topKeys) {
-    pushRequest(k, combined_query[k]);
+    pushRequest(k, combined_query[k], 0);
   }
   request_parts.push(`_=${encodeURIComponent(token)}`);
 
-  const base_origin = String(origin || COMIX_API_ORIGIN).replace(/\/+$/, '');
   return `${base_origin}/api/v1${base_path}?${request_parts.join('&')}`;
+}
+
+function isSafeChapterHref(href) {
+  if (typeof href !== 'string') return false;
+  const trimmed = href.trim();
+  if (!trimmed || CONTROL_CHAR_RE.test(trimmed)) return false;
+  if (trimmed.startsWith('/') && !trimmed.startsWith('//')) return true;
+  return isSafeHttpUrl(trimmed);
+}
+
+function normalizePositiveInt(val, fallback) {
+  const n = Number(val);
+  if (!Number.isFinite(n) || n <= 0) return fallback;
+  return Math.floor(n);
 }
 
 /**
@@ -178,7 +295,7 @@ function parseComixChapterApiItems(root) {
   for (const item of raw_items) {
     if (!item || typeof item !== 'object') continue;
     const href = String(item.url || item.href || '').trim();
-    if (!href) continue;
+    if (!isSafeChapterHref(href)) continue;
     const num = item.number != null ? String(item.number) : '';
     const group =
       item.group && item.group.name ? String(item.group.name).trim() : '';
@@ -186,24 +303,27 @@ function parseComixChapterApiItems(root) {
   }
   return {
     items,
-    total: Number(result.total) || items.length,
-    page: Number(result.page) || 1,
-    lastPage: Number(result.lastPage || result.last_page) || 1,
+    total: normalizePositiveInt(result.total, items.length),
+    page: normalizePositiveInt(result.page, 1),
+    lastPage: normalizePositiveInt(result.lastPage || result.last_page, 1),
   };
 }
 
 function getFileExtFromUrl(src) {
-  const noQuery = String(src || '').split('?')[0];
+  const noQuery = String(src || '').split(/[?#]/)[0];
   const seg = noQuery.split('/').pop() || '';
   const dot = seg.lastIndexOf('.');
-  if (dot > 0) return seg.slice(dot + 1).toLowerCase();
+  if (dot > 0) {
+    const ext = seg.slice(dot + 1).toLowerCase();
+    if (SAFE_EXT_RE.test(ext)) return ext;
+  }
   return 'webp';
 }
 
 function httpUrlFromPageRecord(item) {
   if (!item || typeof item !== 'object' || Array.isArray(item)) return '';
   const http_values = Object.values(item).filter(
-    (field) => typeof field === 'string' && /^https?:\/\//i.test(field.trim()),
+    (field) => isSafeHttpUrl(field),
   );
   if (!http_values.length) return '';
   http_values.sort((left_url, right_url) => right_url.length - left_url.length);
@@ -223,7 +343,7 @@ function buildComixChapterImageUrls(chapterResult) {
     return pages
       .map((item) => {
         const imageUrl = String((item && item.url) || '').trim();
-        if (!imageUrl) return null;
+        if (!isSafeHttpUrl(imageUrl)) return null;
         return {
           imageUrl,
           ext: getFileExtFromUrl(imageUrl),
@@ -234,14 +354,15 @@ function buildComixChapterImageUrls(chapterResult) {
   }
 
   if (pages && typeof pages === 'object') {
-    const baseUrl = String(pages.baseUrl || '');
+    const baseUrl = String(pages.baseUrl || '').trim();
     const items = Array.isArray(pages.items) ? pages.items : [];
     if (items.length) {
       return items
         .map((item) => {
           const relative = String((item && item.url) || '').trim();
-          if (!relative) return null;
+          if (!relative || CONTROL_CHAR_RE.test(relative)) return null;
           const imageUrl = /^https?:\/\//i.test(relative) ? relative : `${baseUrl}${relative}`;
+          if (!isSafeHttpUrl(imageUrl)) return null;
           return {
             imageUrl,
             ext: getFileExtFromUrl(imageUrl),
@@ -257,7 +378,7 @@ function buildComixChapterImageUrls(chapterResult) {
     return value
       .map((item) => {
         const imageUrl = httpUrlFromPageRecord(item);
-        if (!imageUrl) return null;
+        if (!isSafeHttpUrl(imageUrl)) return null;
         return {
           imageUrl,
           ext: getFileExtFromUrl(imageUrl),

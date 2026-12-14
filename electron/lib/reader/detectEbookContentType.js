@@ -3,6 +3,9 @@
 const fs = require('fs');
 const path = require('path');
 
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+const MAX_EBOOK_BYTES = 500 * 1024 * 1024;
+
 /**
  * Detect whether an EPUB or PDF file contains text-based or image-based content.
  *
@@ -10,26 +13,39 @@ const path = require('path');
  * @returns {Promise<{ ok: boolean, contentType?: 'text'|'image', error?: string }>}
  */
 async function detectEbookContentType(absolutePath) {
-  const resolved = path.resolve(String(absolutePath || '').trim());
-  const baseName = path.basename(resolved);
-
-  // Validate file exists and is a file
-  if (!resolved) {
+  if (typeof absolutePath !== 'string') {
+    return { ok: false, error: 'Path is empty.' };
+  }
+  if (CONTROL_CHAR_RE.test(absolutePath)) {
+    return { ok: false, error: 'Path contains invalid characters.' };
+  }
+  const trimmed = absolutePath.trim();
+  if (!trimmed) {
     return { ok: false, error: 'Path is empty.' };
   }
 
+  const resolved = path.resolve(trimmed);
+  const baseName = path.basename(resolved);
+
   let st;
   try {
-    st = fs.statSync(resolved);
+    st = fs.lstatSync(resolved);
   } catch {
     return { ok: false, error: `${baseName}: File not found.` };
   }
 
-  if (!st.isFile()) {
+  if (st.isSymbolicLink() || !st.isFile()) {
     return { ok: false, error: `${baseName}: Not a file.` };
+  }
+  if (st.size > MAX_EBOOK_BYTES) {
+    return { ok: false, error: `${baseName}: File exceeds maximum allowed size.` };
   }
 
   const ext = path.extname(resolved).toLowerCase();
+
+  if ((ext === '.epub' || ext === '.pdf') && st.size <= 0) {
+    return { ok: false, error: `${baseName}: File is empty.` };
+  }
 
   if (ext === '.epub') {
     return detectEpubContentType(resolved, baseName);
@@ -67,8 +83,11 @@ async function detectEpubContentType(filePath, baseName) {
     let xhtmlCount = 0;
     let imageCount = 0;
 
-    for (const spineItem of spineContents) {
-      const id = spineItem.id;
+    const spineLimit = Math.min(spineContents.length, 5000);
+    for (let i = 0; i < spineLimit; i += 1) {
+      const spineItem = spineContents[i];
+      const id = spineItem && spineItem.id;
+      if (!id || !Object.prototype.hasOwnProperty.call(manifest, id)) continue;
       const manifestItem = manifest[id];
       if (!manifestItem) continue;
 
@@ -120,6 +139,9 @@ async function detectPdfContentType(filePath, baseName) {
     try {
       pdfDoc = await loadingTask.promise;
     } catch (e) {
+      try {
+        await loadingTask.destroy?.();
+      } catch {}
       const msg = String(e?.message || e).toLowerCase();
       if (
         msg.includes('password') ||
@@ -132,23 +154,27 @@ async function detectPdfContentType(filePath, baseName) {
       throw e;
     }
 
-    const numPages = pdfDoc.numPages;
-    const pagesToCheck = Math.min(numPages, 5);
+    try {
+      const numPages = pdfDoc.numPages;
+      const pagesToCheck = Math.min(numPages, 5);
 
-    for (let i = 1; i <= pagesToCheck; i++) {
-      const page = await pdfDoc.getPage(i);
-      const textContent = await page.getTextContent();
-      if (textContent.items && textContent.items.length > 0) {
-        await pdfDoc.destroy();
-        return { ok: true, contentType: 'text' };
+      for (let i = 1; i <= pagesToCheck; i++) {
+        const page = await pdfDoc.getPage(i);
+        const textContent = await page.getTextContent();
+        if (textContent.items && textContent.items.length > 0) {
+          return { ok: true, contentType: 'text' };
+        }
       }
-    }
 
-    await pdfDoc.destroy();
-    return { ok: true, contentType: 'image' };
+      return { ok: true, contentType: 'image' };
+    } finally {
+      try {
+        await pdfDoc.destroy();
+      } catch {}
+    }
   } catch (e) {
     return { ok: false, error: `${baseName}: ${e.message || String(e)}` };
   }
 }
 
-module.exports = { detectEbookContentType };
+module.exports = { detectEbookContentType, MAX_EBOOK_BYTES };

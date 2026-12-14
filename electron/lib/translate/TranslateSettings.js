@@ -4,10 +4,61 @@
  * Persist settings vào disk (JSON).
  * Tương tự Koharu settings panel: user chọn provider, nhập API key, chọn model.
  */
+'use strict';
+
+const crypto = require('crypto');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { app } = require('electron');
 const logger = require('../shared/logger');
+
+const DARWIN_SYSTEM_SYMLINK_PARENTS = new Set(['/var', '/tmp', '/etc']);
+
+function hasUnsafeParentDir(targetPath) {
+  let cur = path.dirname(path.resolve(targetPath));
+  while (true) {
+    if (!((process.platform === 'darwin' || os.type() === 'Darwin') && DARWIN_SYSTEM_SYMLINK_PARENTS.has(cur))) {
+      try {
+        const st = fs.lstatSync(cur);
+        if (st.isSymbolicLink() || !st.isDirectory()) return true;
+      } catch (err) {
+        if (!err || err.code !== 'ENOENT') return true;
+      }
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return false;
+}
+
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const MAX_SETTINGS_BYTES = 2 * 1024 * 1024;
+const MAX_MERGE_DEPTH = 16;
+const MAX_API_KEYS = 100;
+
+function isSymlinkOnDisk(targetPath) {
+  try {
+    return fs.lstatSync(targetPath).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+function sanitizeDeepPlainObject(val, depth = 0) {
+  if (depth > MAX_MERGE_DEPTH || val === null || typeof val !== 'object') return val;
+  if (Array.isArray(val)) {
+    return val.map((item) => sanitizeDeepPlainObject(item, depth + 1));
+  }
+  const clean = {};
+  for (const key of Object.keys(val)) {
+    if (FORBIDDEN_KEYS.has(key)) continue;
+    clean[key] = sanitizeDeepPlainObject(val[key], depth + 1);
+  }
+  return clean;
+}
 
 /** Cấu hình các nhà cung cấp AI dịch thuật chuẩn theo phong cách Koharu. */
 const DEFAULT_PROVIDERS = {
@@ -158,7 +209,7 @@ const DEFAULT_SETTINGS = {
 /** Tự động chuyển đổi settings từ schema cũ (apiKeys) sang schema mới (providers). */
 function migrateLegacySettings(saved) {
   if (!saved || typeof saved !== 'object') return saved;
-  const migrated = structuredClone(saved);
+  const migrated = sanitizeDeepPlainObject(structuredClone(saved));
   if (!migrated.providers) {
     migrated.providers = structuredClone(DEFAULT_PROVIDERS);
   }
@@ -275,13 +326,67 @@ function getSettingsPath() {
   return path.join(baseDir, 'translate-settings.json');
 }
 
+function writeJsonAtomicSync(filePath, data) {
+  if (typeof filePath !== 'string' || CONTROL_CHAR_RE.test(filePath) || !filePath.trim()) {
+    throw new Error('Invalid settings path');
+  }
+  const cleanFilePath = path.resolve(filePath.trim());
+  const dir = path.dirname(cleanFilePath);
+  if (hasUnsafeParentDir(cleanFilePath) || isSymlinkOnDisk(dir) || isSymlinkOnDisk(cleanFilePath)) {
+    throw new Error('Refusing to write settings via symlink');
+  }
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  if (hasUnsafeParentDir(cleanFilePath) || isSymlinkOnDisk(dir) || isSymlinkOnDisk(cleanFilePath)) {
+    throw new Error('Refusing to write settings via symlink');
+  }
+  const suffix = `${process.pid}-${Date.now()}-${crypto.randomBytes(6).toString('hex')}`;
+  const tmpPath = `${cleanFilePath}.tmp-${suffix}`;
+  let tmpCreated = false;
+  try {
+    fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), { encoding: 'utf-8', mode: 0o600, flag: 'wx' });
+    tmpCreated = true;
+    if (hasUnsafeParentDir(cleanFilePath) || isSymlinkOnDisk(dir) || isSymlinkOnDisk(cleanFilePath)) {
+      throw new Error('Refusing to write settings via symlink');
+    }
+    fs.renameSync(tmpPath, cleanFilePath);
+    if (process.platform !== 'win32') {
+      try {
+        fs.chmodSync(cleanFilePath, 0o600);
+      } catch {
+        /* ignore chmod error */
+      }
+    }
+  } catch (err) {
+    if (tmpCreated && !isSymlinkOnDisk(tmpPath)) {
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch {
+        /* ignore cleanup errors */
+      }
+    }
+    throw err;
+  }
+}
+
 /** Đọc settings từ disk, merge với defaults và migrate. */
 function loadSettings() {
   const filePath = getSettingsPath();
+  if (hasUnsafeParentDir(filePath)) {
+    logger.warn('[TranslateSettings] Refusing settings inside symlinked directory.');
+    return structuredClone(DEFAULT_SETTINGS);
+  }
   try {
-    if (fs.existsSync(filePath)) {
+    if (fs.existsSync(filePath) || isSymlinkOnDisk(filePath)) {
+      const st = fs.lstatSync(filePath);
+      if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_SETTINGS_BYTES) {
+        logger.warn('[TranslateSettings] Unsafe or oversized settings file ignored.');
+        return structuredClone(DEFAULT_SETTINGS);
+      }
       const raw = fs.readFileSync(filePath, 'utf-8');
       const saved = JSON.parse(raw);
+      if (!saved || typeof saved !== 'object' || Array.isArray(saved)) {
+        return structuredClone(DEFAULT_SETTINGS);
+      }
       const migrated = migrateLegacySettings(saved);
       // Deep merge: saved values override defaults, nhưng giữ mọi key mới từ DEFAULT_SETTINGS
       const merged = deepMerge(structuredClone(DEFAULT_SETTINGS), migrated);
@@ -299,12 +404,14 @@ function loadSettings() {
 
 /** Lưu settings ra disk. */
 function saveSettings(settings) {
+  if (!settings || typeof settings !== 'object' || Array.isArray(settings)) {
+    throw new TypeError('Settings must be an object');
+  }
   const filePath = getSettingsPath();
   try {
-    const dir = path.dirname(filePath);
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    syncApiKeysFromProviders(settings);
-    fs.writeFileSync(filePath, JSON.stringify(settings, null, 2), 'utf-8');
+    const cleanSettings = sanitizeDeepPlainObject(settings);
+    syncApiKeysFromProviders(cleanSettings);
+    writeJsonAtomicSync(filePath, cleanSettings);
     logger.info('[TranslateSettings] Settings saved.');
   } catch (err) {
     logger.error('[TranslateSettings] Failed to save settings:', err.message);
@@ -321,20 +428,25 @@ function updateSettings(partial) {
 }
 
 /** Deep merge hai objects. Source overrides target. */
-function deepMerge(target, source) {
-  if (!source || typeof source !== 'object') return target;
+function deepMerge(target, source, depth = 0) {
+  if (depth > MAX_MERGE_DEPTH || !source || typeof source !== 'object' || Array.isArray(source)) {
+    return target;
+  }
   for (const key of Object.keys(source)) {
+    if (FORBIDDEN_KEYS.has(key)) continue;
+    const hasOwnTarget = Object.prototype.hasOwnProperty.call(target, key);
     if (
       source[key] &&
       typeof source[key] === 'object' &&
       !Array.isArray(source[key]) &&
+      hasOwnTarget &&
       target[key] &&
       typeof target[key] === 'object' &&
       !Array.isArray(target[key])
     ) {
-      target[key] = deepMerge(target[key], source[key]);
+      target[key] = deepMerge(target[key], source[key], depth + 1);
     } else {
-      target[key] = source[key];
+      target[key] = sanitizeDeepPlainObject(source[key], depth + 1);
     }
   }
   return target;
@@ -366,14 +478,14 @@ const TARGET_LANGUAGES = [
  */
 function parseApiKeys(input) {
   if (!input) return [];
-  if (Array.isArray(input)) {
-    return input.map((k) => (typeof k === 'string' ? k.trim() : '')).filter(Boolean);
-  }
-  if (typeof input !== 'string') return [];
-  return input
-    .split(/[\r\n,;]+/)
-    .map((k) => k.trim())
-    .filter((k) => k.length > 0);
+  const rawList = Array.isArray(input)
+    ? input.map((k) => (typeof k === 'string' && !CONTROL_CHAR_RE.test(k) ? k.trim() : ''))
+    : typeof input === 'string'
+      ? input
+          .split(/[\r\n,;]+/)
+          .map((k) => (CONTROL_CHAR_RE.test(k) ? '' : k.trim()))
+      : [];
+  return rawList.filter((k) => k.length > 0).slice(0, MAX_API_KEYS);
 }
 
 function resetSettings(keepApiKeys = true) {

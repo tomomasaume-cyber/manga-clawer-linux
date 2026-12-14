@@ -18,6 +18,11 @@ const SCRAMBLE_HASH_TABLE = {
   '02900': 117532,
 };
 
+const MAX_GRID_DIM = 32;
+const MAX_TILE_COUNT = MAX_GRID_DIM * MAX_GRID_DIM;
+const MAX_IMAGE_BYTES = 50 * 1024 * 1024;
+const MAX_IMAGE_PIXELS = 67_108_864;
+
 let wasmExports = null;
 
 function loadWasmExports() {
@@ -37,7 +42,10 @@ function loadWasmExports() {
  */
 function resolveComixScrambleSeed(hashHeader, seedHeader) {
   const hashKey = String(hashHeader || '').trim();
-  const hashXor = hashKey ? SCRAMBLE_HASH_TABLE[hashKey] ?? 0 : 0;
+  const hashXor =
+    hashKey && Object.prototype.hasOwnProperty.call(SCRAMBLE_HASH_TABLE, hashKey)
+      ? SCRAMBLE_HASH_TABLE[hashKey]
+      : 0;
   const seedNum = parseInt(String(seedHeader || '0'), 10) || 0;
   return (seedNum ^ hashXor) >>> 0;
 }
@@ -59,10 +67,16 @@ function resolveComixAlgoVersion(algoHeader) {
  * @returns {number[]}
  */
 function buildComixTileOrder(seed, tileCount, algoVersion) {
+  if (!Number.isInteger(tileCount) || tileCount < 1 || tileCount > MAX_TILE_COUNT) {
+    throw new RangeError(`Invalid tileCount: ${tileCount}`);
+  }
   const exportsApi = loadWasmExports();
   const builder =
     algoVersion === 2 ? exportsApi.buildOrderV2 : exportsApi.buildOrderV1;
   const ptr = builder(seed >>> 0, tileCount | 0);
+  if (!Number.isInteger(ptr) || ptr < 0 || ptr + tileCount * 4 > exportsApi.memory.buffer.byteLength) {
+    throw new RangeError('WASM tile order pointer out of bounds');
+  }
   return Array.from(new Int32Array(exportsApi.memory.buffer, ptr, tileCount));
 }
 
@@ -72,17 +86,29 @@ function buildComixTileOrder(seed, tileCount, algoVersion) {
  * @returns {{cols: number, rows: number}}
  */
 function parseComixScrambleGrid(gridHeader) {
-  const parts = String(gridHeader || '5x5')
-    .split('x')
-    .map((p) => parseInt(p, 10) || 5);
+  const clampDim = (raw) => {
+    const n = parseInt(raw, 10);
+    if (!Number.isFinite(n) || n < 1) return 5;
+    return Math.min(MAX_GRID_DIM, n);
+  };
+  const parts = String(gridHeader || '5x5').split('x').map(clampDim);
   return { cols: parts[0] ?? 5, rows: parts[1] ?? 5 };
 }
 
 function copyTile(srcBuf, dstBuf, width, channels, sx, sy, dx, dy, tileW, tileH) {
+  const rowBytes = tileW * channels;
   for (let y = 0; y < tileH; y++) {
     const srcOff = ((sy + y) * width + sx) * channels;
     const dstOff = ((dy + y) * width + dx) * channels;
-    srcBuf.copy(dstBuf, dstOff, srcOff, srcOff + tileW * channels);
+    if (
+      srcOff < 0 ||
+      dstOff < 0 ||
+      srcOff + rowBytes > srcBuf.length ||
+      dstOff + rowBytes > dstBuf.length
+    ) {
+      continue;
+    }
+    srcBuf.copy(dstBuf, dstOff, srcOff, srcOff + rowBytes);
   }
 }
 
@@ -108,9 +134,16 @@ function requireSharpForDescramble() {
  * @returns {Promise<Buffer>} webp buffer
  */
 async function descrambleComixImageBuffer(imageBuffer, meta = {}) {
-  const seed = resolveComixScrambleSeed(meta.hash, meta.seed);
-  const algoVersion = resolveComixAlgoVersion(meta.algo);
-  const { cols, rows } = parseComixScrambleGrid(meta.grid);
+  if (!Buffer.isBuffer(imageBuffer) && !(imageBuffer instanceof Uint8Array)) {
+    throw new Error('Invalid image buffer');
+  }
+  if (imageBuffer.byteLength === 0 || imageBuffer.byteLength > MAX_IMAGE_BYTES) {
+    throw new Error('Invalid or oversized image buffer');
+  }
+  const safeMeta = meta && typeof meta === 'object' ? meta : {};
+  const seed = resolveComixScrambleSeed(safeMeta.hash, safeMeta.seed);
+  const algoVersion = resolveComixAlgoVersion(safeMeta.algo);
+  const { cols, rows } = parseComixScrambleGrid(safeMeta.grid);
   const tileCount = cols * rows;
   if (!seed || tileCount < 1) {
     return Buffer.from(imageBuffer);
@@ -126,6 +159,9 @@ async function descrambleComixImageBuffer(imageBuffer, meta = {}) {
   const width = info.width;
   const height = info.height;
   const channels = info.channels;
+  if (width <= 0 || height <= 0 || width * height > MAX_IMAGE_PIXELS) {
+    throw new Error('Invalid or oversized image dimensions');
+  }
   const tileW = Math.floor(width / cols);
   const tileH = Math.floor(height / rows);
   if (tileW < 1 || tileH < 1) {
@@ -138,6 +174,7 @@ async function descrambleComixImageBuffer(imageBuffer, meta = {}) {
 
   for (let n = 0; n < tileCount; n++) {
     const destIdx = order[n];
+    if (!Number.isInteger(destIdx) || destIdx < 0 || destIdx >= tileCount) continue;
     const srcCol = n % cols;
     const srcRow = Math.floor(n / cols);
     const dstCol = destIdx % cols;
@@ -166,4 +203,8 @@ module.exports = {
   buildComixTileOrder,
   parseComixScrambleGrid,
   descrambleComixImageBuffer,
+  MAX_GRID_DIM,
+  MAX_TILE_COUNT,
+  MAX_IMAGE_BYTES,
+  MAX_IMAGE_PIXELS,
 };

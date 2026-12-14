@@ -3,6 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const crypto = require('crypto');
 const archiver = require('archiver');
 const { extractImagesFromBook } = require('./extractors');
 const { buildEpubFromImages } = require('../epub/exportEpubCore');
@@ -10,22 +11,166 @@ const { buildMobiFromImages } = require('../mobi/exportMobiCore');
 const { generatePdf } = require('../pdfGenerator');
 const { formatFolderName } = require('../../shared/mangaUtils');
 
-function buildCbzArchive(images, outputPath, { onProgress = () => {}, signal } = {}) {
+const MAX_BATCH_ITEMS = 1_000;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const MAX_IMAGE_FILE_BYTES = 100 * 1024 * 1024;
+const SAFE_EXT_RE = /^\.[a-z0-9]{1,8}$/i;
+const DARWIN_SYSTEM_SYMLINK_PARENTS = new Set(['/var', '/tmp', '/etc']);
+
+function isSafePathString(p) {
+  return typeof p === 'string' && !CONTROL_CHAR_RE.test(p) && p.trim().length > 0;
+}
+
+function isSymlinkSync(targetPath) {
+  try {
+    return fs.lstatSync(targetPath).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+function hasUnsafeParentDir(targetPath) {
+  let cur = path.dirname(path.resolve(targetPath));
+  while (true) {
+    if (!((process.platform === 'darwin' || os.type() === 'Darwin') && DARWIN_SYSTEM_SYMLINK_PARENTS.has(cur))) {
+      try {
+        const st = fs.lstatSync(cur);
+        if (st.isSymbolicLink() || !st.isDirectory()) return true;
+      } catch (err) {
+        if (!err || err.code !== 'ENOENT') return true;
+      }
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return false;
+}
+
+function assertSafeImageFileSync(filePath) {
+  if (!isSafePathString(filePath)) {
+    throw new Error('Đường dẫn ảnh không hợp lệ');
+  }
+  if (hasUnsafeParentDir(filePath)) {
+    throw new Error('Từ chối đọc ảnh qua thư mục symlink');
+  }
+  const st = fs.lstatSync(filePath);
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new Error('Từ chối đọc ảnh symlink hoặc không phải tệp');
+  }
+  if (st.size > MAX_IMAGE_FILE_BYTES) {
+    throw new Error('Ảnh vượt quá giới hạn dung lượng');
+  }
+}
+
+function sanitizeImageExt(rawNameOrPath) {
+  const ext = path.extname(String(rawNameOrPath || '')).toLowerCase();
+  return SAFE_EXT_RE.test(ext) ? ext : '.jpg';
+}
+
+function ensureSafeDirSync(dirPath, errMsg = 'Thư mục đầu ra không được là symlink') {
+  if (hasUnsafeParentDir(dirPath)) {
+    throw new Error(errMsg);
+  }
+  let st = null;
+  try {
+    st = fs.lstatSync(dirPath);
+  } catch (err) {
+    if (!err || err.code !== 'ENOENT') throw err;
+  }
+  if (st) {
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(errMsg);
+    }
+    return;
+  }
+  fs.mkdirSync(dirPath, { recursive: true });
+  const created = fs.lstatSync(dirPath);
+  if (created.isSymbolicLink() || !created.isDirectory()) {
+    throw new Error(errMsg);
+  }
+}
+
+function buildCbzArchive(images, outputPath, opts = {}) {
+  const safeOpts = opts && typeof opts === 'object' ? opts : {};
+  const onProgress = typeof safeOpts.onProgress === 'function' ? safeOpts.onProgress : () => {};
+  const signal = safeOpts.signal;
   return new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(new Error('Đã hủy đóng gói CBZ'));
+    if (!Array.isArray(images)) return reject(new Error('Danh sách ảnh không hợp lệ'));
+    if (!isSafePathString(outputPath)) return reject(new Error('Đường dẫn đầu ra không hợp lệ'));
 
-    const outDir = path.dirname(outputPath);
-    if (!fs.existsSync(outDir)) {
-      fs.mkdirSync(outDir, { recursive: true });
+    const cleanOutputPath = outputPath.trim();
+    if (isSymlinkSync(cleanOutputPath) || hasUnsafeParentDir(cleanOutputPath)) {
+      return reject(new Error('Từ chối ghi đè tệp đích symlink'));
+    }
+    const outDir = path.dirname(cleanOutputPath);
+    try {
+      ensureSafeDirSync(outDir, 'Thư mục đầu ra không được là symlink');
+    } catch (dirErr) {
+      return reject(dirErr);
     }
 
-    const output = fs.createWriteStream(outputPath);
+    const tmpOutPath = `${cleanOutputPath}.part-${process.pid}-${Date.now()}-${crypto.randomBytes(6).toString('hex')}`;
+    const output = fs.createWriteStream(tmpOutPath, { flags: 'wx', mode: 0o600 });
     const archive = archiver('zip', { zlib: { level: 6 } });
+    let settled = false;
 
-    output.on('close', () => resolve({ ok: true, outputPath }));
-    archive.on('error', reject);
+    const cleanupTmp = () => {
+      try {
+        if (fs.existsSync(tmpOutPath)) fs.unlinkSync(tmpOutPath);
+      } catch {
+        /* ignore temp cleanup errors */
+      }
+    };
+
+    const onAbort = () => fail(new Error('Đã hủy đóng gói CBZ'));
+    const cleanupAbort = () => {
+      if (signal && typeof signal.removeEventListener === 'function') {
+        signal.removeEventListener('abort', onAbort);
+      }
+    };
+
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanupAbort();
+      try {
+        archive.abort();
+      } catch {
+        /* ignore */
+      }
+      output.destroy();
+      cleanupTmp();
+      reject(err);
+    };
+
+    if (signal && typeof signal.addEventListener === 'function') {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    output.on('error', fail);
+    archive.on('error', fail);
+    output.on('close', () => {
+      if (settled) return;
+      if (signal?.aborted) {
+        return fail(new Error('Đã hủy đóng gói CBZ'));
+      }
+      try {
+        if (isSymlinkSync(cleanOutputPath) || hasUnsafeParentDir(cleanOutputPath)) {
+          return fail(new Error('Từ chối ghi đè tệp đích symlink'));
+        }
+        fs.renameSync(tmpOutPath, cleanOutputPath);
+        settled = true;
+        cleanupAbort();
+        resolve({ ok: true, outputPath: cleanOutputPath });
+      } catch (renameErr) {
+        fail(renameErr);
+      }
+    });
 
     archive.on('progress', (prog) => {
+      if (settled) return;
       const { entries } = prog;
       onProgress({
         message: `Đang nén CBZ (${entries.processed}/${entries.total})`,
@@ -34,39 +179,61 @@ function buildCbzArchive(images, outputPath, { onProgress = () => {}, signal } =
       });
     });
 
-    archive.pipe(output);
+    try {
+      archive.pipe(output);
 
-    images.forEach((img, idx) => {
-      if (signal?.aborted) {
-        archive.abort();
-        return reject(new Error('Đã hủy đóng gói CBZ'));
+      for (let idx = 0; idx < images.length; idx += 1) {
+        if (settled || signal?.aborted) {
+          fail(new Error('Đã hủy đóng gói CBZ'));
+          return;
+        }
+        const img = images[idx];
+        if (!img || !isSafePathString(img.path)) continue;
+        const cleanImgPath = img.path.trim();
+        assertSafeImageFileSync(cleanImgPath);
+        const ext = sanitizeImageExt(img.name || cleanImgPath);
+        const entryName = `${String(idx + 1).padStart(4, '0')}${ext}`;
+        archive.file(cleanImgPath, { name: entryName });
       }
-      const ext = path.extname(img.name || img.path);
-      const entryName = `${String(idx + 1).padStart(4, '0')}${ext}`;
-      archive.file(img.path, { name: entryName });
-    });
 
-    archive.finalize();
+      archive.finalize();
+    } catch (syncErr) {
+      fail(syncErr);
+    }
   });
 }
 
 /**
  * Trích xuất ảnh ra một thư mục đích.
  */
-async function copyImagesToFolder(images, outputDir, { onProgress = () => {}, signal } = {}) {
-  if (!fs.existsSync(outputDir)) {
-    fs.mkdirSync(outputDir, { recursive: true });
+async function copyImagesToFolder(images, outputDir, opts = {}) {
+  const safeOpts = opts && typeof opts === 'object' ? opts : {};
+  const onProgress = typeof safeOpts.onProgress === 'function' ? safeOpts.onProgress : () => {};
+  const signal = safeOpts.signal;
+  if (!Array.isArray(images)) {
+    throw new Error('Danh sách ảnh không hợp lệ');
   }
+  if (!isSafePathString(outputDir)) {
+    throw new Error('Thư mục đầu ra không hợp lệ');
+  }
+  const cleanOutputDir = outputDir.trim();
+  ensureSafeDirSync(cleanOutputDir, 'Thư mục đầu ra không được là symlink');
 
   const total = images.length;
   for (let i = 0; i < total; i += 1) {
     if (signal?.aborted) throw new Error('Đã hủy trích xuất ảnh');
     const img = images[i];
-    const ext = path.extname(img.name || img.path);
+    if (!img || !isSafePathString(img.path)) continue;
+    const cleanImgPath = img.path.trim();
+    assertSafeImageFileSync(cleanImgPath);
+    const ext = sanitizeImageExt(img.name || cleanImgPath);
     const destName = `${String(i + 1).padStart(4, '0')}${ext}`;
-    const destFile = path.join(outputDir, destName);
+    const destFile = path.join(cleanOutputDir, destName);
+    if (isSymlinkSync(destFile) || hasUnsafeParentDir(destFile)) {
+      throw new Error('Từ chối ghi đè tệp đích symlink');
+    }
 
-    fs.copyFileSync(img.path, destFile);
+    fs.copyFileSync(cleanImgPath, destFile);
     onProgress({
       message: `Đang lưu ảnh (${i + 1}/${total})`,
       done: i + 1,
@@ -74,7 +241,7 @@ async function copyImagesToFolder(images, outputDir, { onProgress = () => {}, si
     });
   }
 
-  return { ok: true, outputPath: outputDir };
+  return { ok: true, outputPath: cleanOutputDir };
 }
 
 function computeExpectedOutputPath(resolvedInput, format, outputDir) {
@@ -96,24 +263,37 @@ function isSameFilesystemPath(a, b) {
 }
 
 async function writeFileWithAtomicSamePathGuard(outPath, resolvedInput, writeFn) {
-  if (!isSameFilesystemPath(outPath, resolvedInput)) {
-    return await writeFn(outPath);
+  if (!isSafePathString(outPath)) {
+    throw new Error('Đường dẫn đầu ra không hợp lệ');
+  }
+  const cleanOutPath = outPath.trim();
+  if (isSymlinkSync(cleanOutPath) || hasUnsafeParentDir(cleanOutPath)) {
+    throw new Error('Từ chối ghi đè tệp đích symlink');
+  }
+  if (!isSameFilesystemPath(cleanOutPath, resolvedInput)) {
+    return await writeFn(cleanOutPath);
   }
 
-  const ext = path.extname(outPath);
-  const stem = ext ? outPath.slice(0, -ext.length) : outPath;
-  const tmpOutPath = `${stem}.converting-${process.pid}-${Date.now()}${ext}`;
+  const ext = path.extname(cleanOutPath);
+  const stem = ext ? cleanOutPath.slice(0, -ext.length) : cleanOutPath;
+  const tmpOutPath = `${stem}.converting-${process.pid}-${Date.now()}-${crypto.randomBytes(6).toString('hex')}${ext}`;
 
   try {
     const res = await writeFn(tmpOutPath);
     if (res && res.ok !== false && fs.existsSync(tmpOutPath)) {
+      if (isSymlinkSync(cleanOutPath) || hasUnsafeParentDir(cleanOutPath)) {
+        throw new Error('Từ chối ghi đè tệp đích symlink');
+      }
       try {
-        fs.renameSync(tmpOutPath, outPath);
+        fs.renameSync(tmpOutPath, cleanOutPath);
       } catch {
-        fs.copyFileSync(tmpOutPath, outPath);
+        if (isSymlinkSync(cleanOutPath) || hasUnsafeParentDir(cleanOutPath)) {
+          throw new Error('Từ chối ghi đè tệp đích symlink');
+        }
+        fs.copyFileSync(tmpOutPath, cleanOutPath);
         fs.rmSync(tmpOutPath, { force: true });
       }
-      return { ...res, outputPath: outPath };
+      return { ...res, outputPath: cleanOutPath };
     }
     return res;
   } finally {
@@ -128,14 +308,21 @@ async function writeFileWithAtomicSamePathGuard(outPath, resolvedInput, writeFn)
 }
 
 function resolveItemOutputDir(inputPath, outputDir, inPlace, targetFormat) {
-  if (!inPlace) return String(outputDir || '').trim();
-  const resolved = path.resolve(inputPath);
-  if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
-    const fmt = String(targetFormat || '').toLowerCase();
-    if (fmt === 'folder' || fmt === 'images') {
-      return path.dirname(resolved);
+  if (!inPlace || !isSafePathString(inputPath)) {
+    return isSafePathString(outputDir) ? outputDir.trim() : (typeof outputDir === 'string' ? outputDir : '');
+  }
+  const resolved = path.resolve(inputPath.trim());
+  try {
+    const st = fs.lstatSync(resolved);
+    if (!st.isSymbolicLink() && st.isDirectory()) {
+      const fmt = String(targetFormat || '').toLowerCase();
+      if (fmt === 'folder' || fmt === 'images') {
+        return path.dirname(resolved);
+      }
+      return resolved;
     }
-    return resolved;
+  } catch {
+    // ignore stat errors
   }
   return path.dirname(resolved);
 }
@@ -150,24 +337,43 @@ function resolveItemOutputDir(inputPath, outputDir, inPlace, targetFormat) {
  * @param {function} [params.onProgress]
  * @param {AbortSignal} [params.signal]
  */
-async function convertSingleBook({
-  inputPath,
-  targetFormat,
-  outputDir,
-  options = {},
-  onProgress = () => {},
-  signal,
-}) {
-  if (typeof inputPath !== 'string' || !inputPath.trim()) {
+async function convertSingleBook(params) {
+  if (!params || typeof params !== 'object') {
+    return { ok: false, error: 'Tham số chuyển đổi không hợp lệ.' };
+  }
+  const {
+    inputPath,
+    targetFormat,
+    outputDir: rawOutputDir,
+    options: rawOptions = {},
+    onProgress: rawOnProgress = () => {},
+    signal,
+  } = params;
+  const options = rawOptions && typeof rawOptions === 'object' ? rawOptions : {};
+  const onProgress = typeof rawOnProgress === 'function' ? rawOnProgress : () => {};
+  let outputDir = rawOutputDir;
+  if (!isSafePathString(inputPath)) {
     return { ok: false, error: 'Tệp nguồn không tồn tại.' };
   }
-  const resolvedInput = path.resolve(inputPath);
-  if (!fs.existsSync(resolvedInput)) {
+  const resolvedInput = path.resolve(inputPath.trim());
+  let inputStat = null;
+  try {
+    inputStat = fs.lstatSync(resolvedInput);
+  } catch {
+    inputStat = null;
+  }
+  if (!inputStat) {
     return { ok: false, error: 'Tệp nguồn không tồn tại.' };
   }
-  const cleanOutputDir = String(outputDir || '').trim();
-  if (!cleanOutputDir) {
-    return { ok: false, error: 'Thiếu thư mục đầu ra.' };
+  if (hasUnsafeParentDir(resolvedInput) || inputStat.isSymbolicLink() || (!inputStat.isFile() && !inputStat.isDirectory())) {
+    return { ok: false, error: 'Tệp nguồn không hợp lệ (symlink).' };
+  }
+  if (!isSafePathString(rawOutputDir)) {
+    return { ok: false, error: 'Thư mục đầu ra không hợp lệ.' };
+  }
+  const cleanOutputDir = rawOutputDir.trim();
+  if (isSymlinkSync(cleanOutputDir) || hasUnsafeParentDir(cleanOutputDir)) {
+    return { ok: false, error: 'Thư mục đầu ra không được là symlink.' };
   }
 
   const format = String(targetFormat || '').toLowerCase();
@@ -178,18 +384,27 @@ async function convertSingleBook({
 
   if (options.skipExisting) {
     const expectedOut = computeExpectedOutputPath(resolvedInput, format, cleanOutputDir);
-    const alreadyExists =
-      format === 'folder' || format === 'images'
-        ? fs.existsSync(expectedOut) && fs.statSync(expectedOut).isDirectory() && fs.readdirSync(expectedOut).length > 0
-        : fs.existsSync(expectedOut) && fs.statSync(expectedOut).isFile();
+    let alreadyExists = false;
+    try {
+      const st = fs.lstatSync(expectedOut);
+      alreadyExists = !st.isSymbolicLink() && (
+        format === 'folder' || format === 'images'
+          ? st.isDirectory() && fs.readdirSync(expectedOut).length > 0
+          : st.isFile()
+      );
+    } catch {
+      alreadyExists = false;
+    }
     if (alreadyExists) {
       onProgress({ message: 'Bỏ qua (tệp đích đã tồn tại)', percent: 100 });
       return { ok: true, skipped: true, outputPath: expectedOut };
     }
   }
 
-  if (!fs.existsSync(cleanOutputDir)) {
-    fs.mkdirSync(cleanOutputDir, { recursive: true });
+  try {
+    ensureSafeDirSync(cleanOutputDir, 'Thư mục đầu ra không được là symlink.');
+  } catch (dirErr) {
+    return { ok: false, error: dirErr.message };
   }
 
   outputDir = cleanOutputDir;
@@ -300,6 +515,9 @@ async function convertSingleBook({
       if (isSameFilesystemPath(targetFolder, resolvedInput)) {
         return { ok: false, error: 'Thư mục đầu ra trùng với thư mục nguồn.' };
       }
+      if (isSymlinkSync(targetFolder)) {
+        return { ok: false, error: 'Thư mục đầu ra không được là symlink.' };
+      }
       onProgress({ message: 'Đang xuất các file ảnh...', percent: 60 });
       return await copyImagesToFolder(imagesToUse, targetFolder, { onProgress, signal });
     }
@@ -324,15 +542,30 @@ async function convertSingleBook({
 /**
  * Chuyển đổi hàng loạt file sang định dạng mong muốn.
  */
-async function batchConvertBooks({
-  inputPaths = [],
-  targetFormat,
-  outputDir,
-  inPlace = false,
-  options = {},
-  onItemProgress = () => {},
-  signal,
-}) {
+async function batchConvertBooks(params) {
+  if (!params || typeof params !== 'object') {
+    return [];
+  }
+  const {
+    inputPaths: rawInputPaths = [],
+    targetFormat,
+    outputDir,
+    inPlace = false,
+    options = {},
+    onItemProgress: rawOnItemProgress = () => {},
+    signal,
+  } = params;
+  const onItemProgress = typeof rawOnItemProgress === 'function' ? rawOnItemProgress : () => {};
+  const inputPaths = Array.isArray(rawInputPaths) ? rawInputPaths : [];
+  if (inputPaths.length > MAX_BATCH_ITEMS) {
+    return [
+      {
+        input: null,
+        ok: false,
+        error: `Vượt quá giới hạn tối đa ${MAX_BATCH_ITEMS} mục mỗi lần chuyển đổi hàng loạt`,
+      },
+    ];
+  }
   const results = [];
   const total = inputPaths.length;
 
@@ -380,7 +613,7 @@ async function batchConvertBooks({
               index: 1,
               total: 1,
               item: inputPath,
-              message: p.message || `Đang xử lý: ${path.basename(inputPath)}`,
+              message: p.message || `Đang xử lý: ${displayName}`,
             });
           } else {
             const subMsg = p.message ? ` - ${p.message}` : '';
@@ -389,7 +622,7 @@ async function batchConvertBooks({
               index: i + 1,
               total,
               item: inputPath,
-              message: `Đang xử lý (${i + 1}/${total}): ${path.basename(inputPath)}${subMsg}`,
+              message: `Đang xử lý (${i + 1}/${total}): ${displayName}${subMsg}`,
               batchIndex: i + 1,
               batchTotal: total,
             });
@@ -413,4 +646,5 @@ async function batchConvertBooks({
 module.exports = {
   convertSingleBook,
   batchConvertBooks,
+  MAX_BATCH_ITEMS,
 };

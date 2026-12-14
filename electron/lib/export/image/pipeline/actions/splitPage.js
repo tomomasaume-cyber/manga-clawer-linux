@@ -12,40 +12,46 @@ function num(value, min, max, fallback) {
 }
 
 function validate(params = {}) {
+  const safeParams = params && typeof params === 'object' ? params : {};
   const out = {
-    minWidth: num(params.minWidth, 100, 20000, DEFAULTS.minWidth),
-    ratioThreshold: num(params.ratioThreshold, 1, 4, DEFAULTS.ratioThreshold),
-    readingDirection: params.readingDirection === 'rtl' ? 'rtl' : 'ltr',
+    minWidth: num(safeParams.minWidth, 100, 20000, DEFAULTS.minWidth),
+    ratioThreshold: num(safeParams.ratioThreshold, 1, 4, DEFAULTS.ratioThreshold),
+    readingDirection: safeParams.readingDirection === 'rtl' ? 'rtl' : 'ltr',
   };
-  if (params.force === 'split' || params.force === 'keep') out.force = params.force;
-  if (params.customSplit && typeof params.customSplit === 'object') {
-    const topRatio = num(params.customSplit.topRatio, 0.05, 0.95, 0.5);
-    out.customSplit = { topRatio, bottomRatio: num(params.customSplit.bottomRatio, 0.05, 0.95, topRatio) };
+  if (safeParams.force === 'split' || safeParams.force === 'keep') out.force = safeParams.force;
+  if (safeParams.customSplit && typeof safeParams.customSplit === 'object') {
+    const topRatio = num(safeParams.customSplit.topRatio, 0.05, 0.95, 0.5);
+    out.customSplit = { topRatio, bottomRatio: num(safeParams.customSplit.bottomRatio, 0.05, 0.95, topRatio) };
   }
   return out;
 }
 
 function seamMask(width, height, points) {
+  const w = Math.max(1, Math.floor(Number(width) || 1));
+  const h = Math.max(1, Math.floor(Number(height) || 1));
   return Buffer.from(
-    `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}"><polygon points="${points}" fill="#ffffff"/></svg>`
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}"><polygon points="${points}" fill="#ffffff"/></svg>`
   );
 }
 
 async function splitFrame(frame, params) {
-  const { width: W, height: H } = frame.info;
-  const scale = frame.scale || 1;
-  const auto = shouldSplit(W / scale, H / scale, params.minWidth, params.ratioThreshold);
-  const willSplit = params.force === 'split' ? true : params.force === 'keep' ? false : auto;
-  if (!willSplit || W < 2) return { frames: [frame], info: { willSplit: false, auto } };
+  const safeParams = validate(params);
+  const W = frame?.info?.width || 0;
+  const H = frame?.info?.height || 0;
+  if (W < 2 || H < 1) return { frames: [frame], info: { willSplit: false, auto: false } };
+  const scale = Number.isFinite(frame.scale) && frame.scale > 0 ? frame.scale : 1;
+  const auto = shouldSplit(W / scale, H / scale, safeParams.minWidth, safeParams.ratioThreshold);
+  const willSplit = safeParams.force === 'split' ? true : safeParams.force === 'keep' ? false : auto;
+  if (!willSplit) return { frames: [frame], info: { willSplit: false, auto } };
 
   let topX;
   let bottomX;
-  if (params.customSplit) {
-    topX = clampInt(W * params.customSplit.topRatio, 1, W - 1);
-    bottomX = clampInt(W * params.customSplit.bottomRatio, 1, W - 1);
+  if (safeParams.customSplit) {
+    topX = clampInt(W * safeParams.customSplit.topRatio, 1, W - 1);
+    bottomX = clampInt(W * safeParams.customSplit.bottomRatio, 1, W - 1);
   } else {
     const grey = await toSharp(frame).removeAlpha().toColourspace('b-w').raw().toBuffer();
-    topX = findOptimalSplitColumn(grey, W, H);
+    topX = clampInt(findOptimalSplitColumn(grey, W, H), 1, W - 1);
     bottomX = topX;
   }
 
@@ -70,7 +76,7 @@ async function splitFrame(frame, params) {
     );
   }
 
-  const [first, second] = params.readingDirection === 'rtl' ? [right, left] : [left, right];
+  const [first, second] = safeParams.readingDirection === 'rtl' ? [right, left] : [left, right];
   return {
     frames: [
       { ...first, suffix: childSuffix(frame.suffix, 'a') },
@@ -81,10 +87,15 @@ async function splitFrame(frame, params) {
 }
 
 async function apply(frames, params) {
+  if (!Array.isArray(frames) || frames.length === 0) {
+    return { frames: [], info: [] };
+  }
+  const safeParams = validate(params);
   const out = [];
   const info = [];
   for (const frame of frames) {
-    const res = await splitFrame(frame, params);
+    if (!frame || !frame.info) continue;
+    const res = await splitFrame(frame, safeParams);
     out.push(...res.frames);
     info.push(res.info);
   }

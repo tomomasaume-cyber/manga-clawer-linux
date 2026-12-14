@@ -17,6 +17,10 @@ const DEFAULT_OUTLINE_COLOR = '#FFFFFF';
 const DEFAULT_OUTLINE_WIDTH = 3;
 const MIN_FONT_SIZE = 11;
 const MAX_FONT_SIZE = 64;
+const MAX_LAYERS = 500;
+const MAX_LAYER_TEXT_LENGTH = 2000;
+const MAX_LINES_PER_LAYER = 100;
+const MAX_IMAGE_PIXELS = 67_108_864;
 
 /**
  * Tự động tính toán khung chat text (textBbox) nội tiếp bên trong bong bóng thoại (bbox) chuẩn Koharu.
@@ -63,17 +67,26 @@ class TypesettingStep {
    * @returns {Promise<Buffer>} — ảnh final chất lượng cao
    */
   async typeset(imageBuffer, translations, options = {}) {
-    if (!translations || translations.length === 0) return imageBuffer;
+    if (!Buffer.isBuffer(imageBuffer) && !(imageBuffer instanceof Uint8Array)) {
+      throw new Error('Invalid image buffer');
+    }
+    if (!Array.isArray(translations) || translations.length === 0) return imageBuffer;
 
+    const safeOptions = options && typeof options === 'object' ? options : {};
     const metadata = await sharp(imageBuffer).metadata();
     const origW = metadata.width;
     const origH = metadata.height;
+    if (!origW || !origH || origW * origH > MAX_IMAGE_PIXELS) {
+      throw new Error('Invalid or oversized image dimensions');
+    }
 
-    const defaultFillBg = options.fillBackground === true; // Mặc định false: không tô đè hộp trắng lên nét vẽ gốc, giữ nguyên 100% bóng thoại manga
+    const defaultFillBg = safeOptions.fillBackground === true; // Mặc định false: không tô đè hộp trắng lên nét vẽ gốc, giữ nguyên 100% bóng thoại manga
+
+    const boundedTranslations = translations.slice(0, MAX_LAYERS);
 
     // Tạo SVG overlay chứa tất cả các text layers
-    const elements = translations.map((layer, idx) => {
-      if (layer.visible === false) return '';
+    const elements = boundedTranslations.map((layer, idx) => {
+      if (!layer || typeof layer !== 'object' || layer.visible === false) return '';
 
       const rawBbox = Array.isArray(layer.bbox) && layer.bbox.length === 4 ? layer.bbox : [0, 0, 100, 100];
       const bubbleX = Math.max(0, Math.round(Number(rawBbox[0]) || 0));
@@ -88,17 +101,17 @@ class TypesettingStep {
       const w = Math.max(10, Math.round(Number(useBbox[2]) || 100));
       const h = Math.max(10, Math.round(Number(useBbox[3]) || 100));
 
-      const rawText = String(layer.text || layer.translatedText || '');
+      const rawText = String(layer.text || layer.translatedText || '').slice(0, MAX_LAYER_TEXT_LENGTH);
       if (!rawText.trim()) return '';
 
       // Mặc định kiểu chữ Manga Scanlation là UPPERCASE (in hoa) giúp chữ đều đặn, không bị nhảy dòng
       const shouldUppercase = layer.textTransform !== 'none';
       const text = shouldUppercase ? rawText.toUpperCase() : rawText;
 
-      const fontFamily = layer.fontFamily || options.fontFamily || DEFAULT_FONT;
-      const textColor = layer.color || layer.textColor || options.textColor || DEFAULT_TEXT_COLOR;
-      const outlineColor = layer.strokeColor || layer.outlineColor || options.outlineColor || DEFAULT_OUTLINE_COLOR;
-      const rawOutlineWidth = Number(layer.strokeWidth ?? layer.outlineWidth ?? options.outlineWidth ?? DEFAULT_OUTLINE_WIDTH);
+      const fontFamily = layer.fontFamily || safeOptions.fontFamily || DEFAULT_FONT;
+      const textColor = layer.color || layer.textColor || safeOptions.textColor || DEFAULT_TEXT_COLOR;
+      const outlineColor = layer.strokeColor || layer.outlineColor || safeOptions.outlineColor || DEFAULT_OUTLINE_COLOR;
+      const rawOutlineWidth = Number(layer.strokeWidth ?? layer.outlineWidth ?? safeOptions.outlineWidth ?? DEFAULT_OUTLINE_WIDTH);
       const outlineWidth = Math.max(0, Math.min(20, isNaN(rawOutlineWidth) ? DEFAULT_OUTLINE_WIDTH : rawOutlineWidth));
       const align = layer.align || 'center';
       const isBold = layer.bold !== undefined
@@ -128,7 +141,7 @@ class TypesettingStep {
       const textH = Math.max(10, Math.round(h - 2 * padY));
 
       // Wrap text vào các dòng
-      const lines = this._wrapText(text, textW, fontSize);
+      const lines = this._wrapText(text, textW, fontSize).slice(0, MAX_LINES_PER_LAYER);
       const lineHeight = Math.max(10, Math.round(fontSize * 1.25));
       const totalTextHeight = lines.length * lineHeight;
 
@@ -147,7 +160,7 @@ class TypesettingStep {
         const ry = isOval ? Math.round(Math.min(bubbleW, bubbleH) * 0.40) : Math.round(Math.min(bubbleW, bubbleH) * 0.12);
 
         // Thụt lề inset để KHÔNG đè lên viền đen nét vẽ của bóng thoại gốc
-        bgSvg = `<rect x="${bubbleX + inset}" y="${bubbleY + inset}" width="${Math.max(4, bubbleW - 2 * inset)}" height="${Math.max(4, bubbleH - 2 * inset)}" rx="${Math.max(2, rx - inset)}" ry="${Math.max(2, ry - inset)}" fill="${bgCol}" fill-opacity="${bgOpacity}"/>\n`;
+        bgSvg = `<rect x="${bubbleX + inset}" y="${bubbleY + inset}" width="${Math.max(4, bubbleW - 2 * inset)}" height="${Math.max(4, bubbleH - 2 * inset)}" rx="${Math.max(2, rx - inset)}" ry="${Math.max(2, ry - inset)}" fill="${this._escapeXml(bgCol)}" fill-opacity="${bgOpacity}"/>\n`;
       }
 
       // 2. Lớp Typography
@@ -184,8 +197,9 @@ class TypesettingStep {
     let pipeline = sharp(imageBuffer).composite([{ input: svgOverlay, top: 0, left: 0 }]);
 
     // Xác định định dạng xuất file: ưu tiên giữ đúng định dạng ảnh gốc
-    const targetFormat = options.format || metadata.format || 'jpeg';
-    const quality = options.quality || 92;
+    const targetFormat = safeOptions.format || metadata.format || 'jpeg';
+    const rawQual = Number(safeOptions.quality);
+    const quality = Number.isFinite(rawQual) ? Math.max(1, Math.min(100, Math.round(rawQual))) : 92;
 
     if (targetFormat === 'jpeg' || targetFormat === 'jpg') {
       pipeline = pipeline.jpeg({ quality, chromaSubsampling: '4:4:4' });
@@ -196,7 +210,7 @@ class TypesettingStep {
     }
 
     const result = await pipeline.toBuffer();
-    logger.info(`[TypesettingStep] Placed ${translations.length} text layers. Exported format=${targetFormat}, size=${(result.length / 1024).toFixed(0)}KB.`);
+    logger.info(`[TypesettingStep] Placed ${boundedTranslations.length} text layers. Exported format=${targetFormat}, size=${(result.length / 1024).toFixed(0)}KB.`);
     return result;
   }
 
@@ -261,6 +275,7 @@ class TypesettingStep {
   /** Escape XML special characters. */
   _escapeXml(str) {
     return String(str || '')
+      .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '')
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
@@ -268,5 +283,10 @@ class TypesettingStep {
       .replace(/'/g, '&apos;');
   }
 }
+
+TypesettingStep.MAX_LAYERS = MAX_LAYERS;
+TypesettingStep.MAX_LAYER_TEXT_LENGTH = MAX_LAYER_TEXT_LENGTH;
+TypesettingStep.MAX_LINES_PER_LAYER = MAX_LINES_PER_LAYER;
+TypesettingStep.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS;
 
 module.exports = TypesettingStep;

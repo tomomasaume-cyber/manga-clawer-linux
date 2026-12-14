@@ -7,14 +7,32 @@ const { getSharp } = require('../../../shared/checkSharp');
  * @param {{ width: number, height: number, channels: number }} info
  * @returns {{ isBlank: boolean, blankType?: 'white' | 'black' | 'solid', confidence: number, avgMean: number }}
  */
+const MAX_RAW_PIXELS = 1_000_000;
+
 function classifyBlankFromRaw(data, info) {
-  if (!data || !info || !info.width || !info.height || !info.channels) {
+  if (
+    !data ||
+    (!Buffer.isBuffer(data) && !ArrayBuffer.isView(data)) ||
+    !info ||
+    !Number.isInteger(info.width) ||
+    !Number.isInteger(info.height) ||
+    !Number.isInteger(info.channels) ||
+    info.width <= 0 ||
+    info.height <= 0 ||
+    info.channels < 1 ||
+    info.channels > 4
+  ) {
     return { isBlank: false, confidence: 0, avgMean: 128 };
   }
 
   const pixelCount = info.width * info.height;
   const ch = info.channels;
-  if (pixelCount <= 0 || data.length < pixelCount * ch) {
+  if (
+    !Number.isSafeInteger(pixelCount) ||
+    pixelCount <= 0 ||
+    pixelCount > MAX_RAW_PIXELS ||
+    data.length < pixelCount * ch
+  ) {
     return { isBlank: false, confidence: 0, avgMean: 128 };
   }
 
@@ -127,15 +145,21 @@ async function detectBlankPage(sharpOrBuffer, precomputedStats = null) {
       return { isBlank: false, confidence: 0 };
     }
 
-    const { entropy, channels } = stats;
+    const { entropy } = stats;
+    const channels = stats.channels.filter(
+      (c) => c && Number.isFinite(c.mean) && Number.isFinite(c.stdev)
+    );
+    if (channels.length === 0) {
+      return { isBlank: false, confidence: 0 };
+    }
 
     // Protect transparent PNGs whose RGB channels are uniform but alpha draws visible strokes/text
     if (channels.length === 4 || channels.length === 2) {
       const alpha = channels[channels.length - 1];
-      if (alpha && alpha.stdev >= 6 && alpha.mean > 1) {
+      if (alpha.stdev >= 6 && alpha.mean > 1) {
         return { isBlank: false, confidence: 0 };
       }
-      if (alpha && alpha.mean <= 2 && alpha.stdev < 2) {
+      if (alpha.mean <= 2 && alpha.stdev < 2) {
         return { isBlank: true, blankType: 'solid', confidence: 95 };
       }
     }
@@ -152,14 +176,14 @@ async function detectBlankPage(sharpOrBuffer, precomputedStats = null) {
       return { isBlank: true, blankType: 'black', confidence: 100, avgMean };
     }
 
-    if (entropy !== undefined && entropy < 0.8 && avgStdev < 4) {
+    if (Number.isFinite(entropy) && entropy < 0.8 && avgStdev < 4) {
       return { isBlank: true, blankType: 'solid', confidence: 95, avgMean };
     }
 
     return { isBlank: false, confidence: 0, avgMean };
   } catch (err) {
-    return { isBlank: false, confidence: 0, error: err.message };
+    return { isBlank: false, confidence: 0, error: err?.message || String(err) };
   }
 }
 
-module.exports = { detectBlankPage, classifyBlankFromRaw };
+module.exports = { detectBlankPage, classifyBlankFromRaw, MAX_RAW_PIXELS };

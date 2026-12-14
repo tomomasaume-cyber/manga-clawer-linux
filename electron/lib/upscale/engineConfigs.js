@@ -247,8 +247,23 @@ const MODELS = [
   },
 ];
 
+for (const engine of Object.values(ENGINES)) {
+  Object.freeze(engine.denoiseRange);
+  Object.freeze(engine);
+}
+Object.freeze(ENGINES);
+
+for (const model of MODELS) {
+  Object.freeze(model.scales);
+  Object.freeze(model);
+}
+Object.freeze(MODELS);
+
 function getEngineConfig(engineId) {
-  return ENGINES[engineId] || null;
+  if (typeof engineId !== 'string' || !Object.prototype.hasOwnProperty.call(ENGINES, engineId)) {
+    return null;
+  }
+  return ENGINES[engineId];
 }
 
 function getAllEngines() {
@@ -256,14 +271,16 @@ function getAllEngines() {
 }
 
 function getAllModels() {
-  return MODELS;
+  return MODELS.slice();
 }
 
 function getModelsByEngine(engineId) {
+  if (typeof engineId !== 'string') return [];
   return MODELS.filter((m) => m.engineId === engineId);
 }
 
 function getModelConfig(modelId) {
+  if (typeof modelId !== 'string') return null;
   return MODELS.find((m) => m.id === modelId) || null;
 }
 

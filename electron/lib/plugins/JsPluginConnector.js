@@ -4,6 +4,7 @@
  * Provides the same interface as other connectors (HtmlConnectorService, ApiConnectorService)
  * but executes JavaScript plugin code in a sandboxed VM environment.
  */
+'use strict';
 
 const vm = require('vm');
 const cheerio = require('cheerio');
@@ -14,8 +15,51 @@ const { fetchHtml } = require('../download/connector/htmlConnectorUtils');
 const { isLikelyCloudflareOrBlocked, validatePublicHttpUrl } = require('./pluginTemplates');
 const { emitPluginConsole, formatPluginConsoleArgs } = require('./pluginConsoleBridge');
 
+const MAX_PLUGIN_HTTP_BYTES = 20 * 1024 * 1024;
+const MAX_PLUGIN_SOURCE_BYTES = 2 * 1024 * 1024;
+const MIN_PLUGIN_TIMEOUT_MS = 1000;
+const MAX_PLUGIN_TIMEOUT_MS = 60_000;
+const MAX_PLUGIN_HEADERS = 30;
+const MAX_HEADER_VALUE_LENGTH = 4096;
+const MAX_CHAPTER_IMAGES = 2000;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const FORBIDDEN_HEADERS = new Set([
+  'host',
+  'content-length',
+  'transfer-encoding',
+  'connection',
+  'proxy-authorization',
+  'te',
+  'trailer',
+  'upgrade',
+]);
+const HEADER_NAME_RE = /^[a-zA-Z0-9-]+$/;
+
+function sanitizePluginHeaders(rawHeaders) {
+  if (!rawHeaders || typeof rawHeaders !== 'object' || Array.isArray(rawHeaders)) return {};
+  const clean = {};
+  let count = 0;
+  for (const key of Object.keys(rawHeaders)) {
+    if (count >= MAX_PLUGIN_HEADERS) break;
+    if (FORBIDDEN_KEYS.has(key) || CONTROL_CHAR_RE.test(key)) continue;
+    const lower = key.toLowerCase();
+    if (!HEADER_NAME_RE.test(key) || FORBIDDEN_HEADERS.has(lower)) continue;
+    const val = rawHeaders[key];
+    if (typeof val !== 'string' || CONTROL_CHAR_RE.test(val) || val.length > MAX_HEADER_VALUE_LENGTH) {
+      continue;
+    }
+    clean[key] = val;
+    count += 1;
+  }
+  return clean;
+}
+
 class JsPluginConnector extends BaseConnectorService {
   constructor({ metadata, source, pluginId, fetchHtmlImpl = null }) {
+    if (typeof source !== 'string' || Buffer.byteLength(source, 'utf8') > MAX_PLUGIN_SOURCE_BYTES) {
+      throw new Error(`Plugin source exceeds size limit (${MAX_PLUGIN_SOURCE_BYTES} bytes)`);
+    }
     super({
       domain: metadata.baseUrl,
       label: metadata.name,
@@ -73,6 +117,9 @@ class JsPluginConnector extends BaseConnectorService {
       // HTML parsing API
       html: Object.freeze({
         parse: (htmlString) => {
+          if (typeof htmlString !== 'string' || htmlString.length > MAX_PLUGIN_HTTP_BYTES) {
+            throw new Error('html.parse: invalid or oversized HTML input');
+          }
           const $ = cheerio.load(htmlString);
           
           // Return a safe wrapper around cheerio
@@ -119,9 +166,15 @@ class JsPluginConnector extends BaseConnectorService {
       utils: Object.freeze({
         resolveUrl: (base, relative) => {
           try {
-            return new URL(relative, base).href;
+            if (typeof relative === 'string' && CONTROL_CHAR_RE.test(relative)) return '';
+            if (typeof base === 'string' && CONTROL_CHAR_RE.test(base)) return '';
+            const resolved = new URL(relative, base);
+            if (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') {
+              return '';
+            }
+            return resolved.href;
           } catch {
-            return relative;
+            return '';
           }
         },
         
@@ -149,7 +202,13 @@ class JsPluginConnector extends BaseConnectorService {
       throw new Error(`HTTP ${method} blocked: ${urlCheck.error}`);
     }
 
-    const reqHeaders = { ...(options?.headers || {}) };
+    const safeOpts = options && typeof options === 'object' ? options : {};
+    const rawTimeout = Number(safeOpts.timeout);
+    const timeout = Number.isFinite(rawTimeout) && rawTimeout > 0
+      ? Math.max(MIN_PLUGIN_TIMEOUT_MS, Math.min(MAX_PLUGIN_TIMEOUT_MS, Math.floor(rawTimeout)))
+      : 30_000;
+
+    const reqHeaders = sanitizePluginHeaders(safeOpts.headers);
     const hasReferer = Object.keys(reqHeaders).some((k) => k.toLowerCase() === 'referer');
     if (!hasReferer && this.domain) {
       reqHeaders.Referer = this.domain;
@@ -174,18 +233,17 @@ class JsPluginConnector extends BaseConnectorService {
     }
 
     try {
+      const axiosConfig = {
+        headers: reqHeaders,
+        timeout,
+        maxRedirects: 5,
+        maxContentLength: MAX_PLUGIN_HTTP_BYTES,
+        maxBodyLength: MAX_PLUGIN_HTTP_BYTES,
+      };
       const response =
         method === 'POST'
-          ? await axios.post(url, data, {
-              headers: reqHeaders,
-              timeout: options.timeout || 30000,
-              maxRedirects: 5,
-            })
-          : await axios.get(url, {
-              headers: reqHeaders,
-              timeout: options.timeout || 30000,
-              maxRedirects: 5,
-            });
+          ? await axios.post(url, data, axiosConfig)
+          : await axios.get(url, axiosConfig);
       const finalUrl = response?.request?.res?.responseUrl;
       if (finalUrl && !validatePublicHttpUrl(finalUrl).ok) {
         throw new Error('HTTP redirect to internal address blocked');
@@ -315,6 +373,9 @@ class JsPluginConnector extends BaseConnectorService {
    * Call a plugin function with timeout
    */
   async _callPluginFunction(funcName, args, timeout = 60000) {
+    if (!this.plugin) {
+      throw new Error('Plugin has been disposed.');
+    }
     const func = this.plugin[funcName];
     if (typeof func !== 'function') {
       throw new Error(`Plugin does not implement ${funcName} function.`);
@@ -324,6 +385,7 @@ class JsPluginConnector extends BaseConnectorService {
       const timer = setTimeout(() => {
         reject(new Error(`Plugin function ${funcName} timed out after ${timeout}ms`));
       }, timeout);
+      if (typeof timer.unref === 'function') timer.unref();
 
       try {
         const result = func.apply(this.plugin, args);
@@ -355,12 +417,15 @@ class JsPluginConnector extends BaseConnectorService {
    */
   supports(url) {
     try {
+      if (typeof url !== 'string' || CONTROL_CHAR_RE.test(url)) return false;
       const urlObj = new URL(url);
+      if (urlObj.protocol !== 'http:' && urlObj.protocol !== 'https:') return false;
+      if (urlObj.username || urlObj.password) return false;
       const host = urlObj.hostname.toLowerCase();
-      
-      return this.metadata.allowedDomains.some(domain => {
-        const d = domain.toLowerCase();
-        return host === d || host.endsWith(`.${d}`);
+      const allowed = Array.isArray(this.metadata?.allowedDomains) ? this.metadata.allowedDomains : [];
+      return allowed.some((domain) => {
+        const d = String(domain || '').toLowerCase();
+        return Boolean(d) && (host === d || host.endsWith(`.${d}`));
       });
     } catch {
       return false;
@@ -381,7 +446,8 @@ class JsPluginConnector extends BaseConnectorService {
 
       this.consecutiveErrors = 0;
 
-      const coverUrl = result.coverUrl != null ? String(result.coverUrl).trim() : '';
+      const rawCoverUrl = result.coverUrl != null ? String(result.coverUrl).trim() : '';
+      const coverUrl = rawCoverUrl && validatePublicHttpUrl(rawCoverUrl).ok ? rawCoverUrl : '';
       const author = result.author != null ? String(result.author).trim() : '';
       const rawDesc =
         result.description != null ? String(result.description).trim() : '';
@@ -400,10 +466,12 @@ class JsPluginConnector extends BaseConnectorService {
           siteId: this.id,
           sourceLabel: this.label,
         },
-        chapters: (result.chapters || []).map((ch, idx) => ({
-          title: ch.title || `Chapter ${idx + 1}`,
-          url: ch.url,
-        })),
+        chapters: (Array.isArray(result.chapters) ? result.chapters : [])
+          .filter((ch) => ch && typeof ch === 'object' && validatePublicHttpUrl(ch.url).ok)
+          .map((ch, idx) => ({
+            title: ch.title || `Chapter ${idx + 1}`,
+            url: String(ch.url).trim(),
+          })),
       };
     } catch (e) {
       this.consecutiveErrors++;
@@ -428,13 +496,14 @@ class JsPluginConnector extends BaseConnectorService {
 
       this.consecutiveErrors = 0;
       
-      return imageUrls.map((url) => {
-        const strUrl = String(url || '').trim();
-        return {
+      return imageUrls
+        .map((url) => String(url || '').trim())
+        .filter((strUrl) => validatePublicHttpUrl(strUrl).ok)
+        .slice(0, MAX_CHAPTER_IMAGES)
+        .map((strUrl) => ({
           imageUrl: strUrl,
           ext: this._guessExt(strUrl),
-        };
-      });
+        }));
     } catch (e) {
       this.consecutiveErrors++;
       logger.error(`[JsPluginConnector] Error in fetchChapterImages for ${this.pluginId}:`, e);

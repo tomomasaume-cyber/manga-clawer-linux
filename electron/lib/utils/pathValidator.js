@@ -26,10 +26,30 @@ function validateDirectory(dirPath) {
       error: 'Đường dẫn thư mục trống.',
     };
   }
+  if (/[\x00-\x1f]/.test(trimmed)) {
+    return {
+      ok: false,
+      exists: false,
+      writable: false,
+      canCreate: false,
+      reason: 'invalid_path',
+      error: 'Đường dẫn chứa ký tự không hợp lệ.',
+    };
+  }
 
   // 1. Check unmounted macOS volume (/Volumes/<volName>)
   const volMatch = /^\/Volumes\/([^/]+)/.exec(trimmed);
   if (volMatch) {
+    if (volMatch[1] === '.' || volMatch[1] === '..') {
+      return {
+        ok: false,
+        exists: false,
+        writable: false,
+        canCreate: false,
+        reason: 'invalid_path',
+        error: 'Đường dẫn ổ đĩa không hợp lệ.',
+      };
+    }
     const volumeRoot = `/Volumes/${volMatch[1]}`;
     if (!fs.existsSync(volumeRoot)) {
       return {
@@ -43,8 +63,8 @@ function validateDirectory(dirPath) {
     }
   }
 
-  // 2. Check unmounted Windows drive letter (e.g. D:\, E:\)
-  if (process.platform === 'win32' || /^[a-zA-Z]:[/\\]/.test(trimmed)) {
+  // 2. Check unmounted Windows drive letter (e.g. D:\, E:\) — skip UNC paths like \\server\share
+  if (/^[a-zA-Z]:[/\\]/.test(trimmed)) {
     const rootDrive = trimmed.slice(0, 3);
     if (!fs.existsSync(rootDrive)) {
       return {
@@ -56,6 +76,23 @@ function validateDirectory(dirPath) {
         error: `Ổ đĩa "${rootDrive}" không tồn tại hoặc đã bị ngắt kết nối.`,
       };
     }
+  }
+
+  // Detect broken symlinks before falling through to parent creation check
+  try {
+    const linkStat = fs.lstatSync(trimmed);
+    if (linkStat && linkStat.isSymbolicLink() && !fs.existsSync(trimmed)) {
+      return {
+        ok: false,
+        exists: true,
+        writable: false,
+        canCreate: false,
+        reason: 'not_directory',
+        error: `Đường dẫn "${trimmed}" là liên kết tượng trưng bị hỏng.`,
+      };
+    }
+  } catch {
+    /* ENOENT -> treat as non-existent path below */
   }
 
   // 3. Path already exists on disk
@@ -106,10 +143,12 @@ function validateDirectory(dirPath) {
   // 4. Path does not exist - find nearest existing ancestor
   let ancestor = path.dirname(trimmed);
   let prevAncestor = trimmed;
+  let hops = 0;
 
-  while (ancestor && ancestor !== prevAncestor && !fs.existsSync(ancestor)) {
+  while (hops < 256 && ancestor && ancestor !== prevAncestor && !fs.existsSync(ancestor)) {
     prevAncestor = ancestor;
     ancestor = path.dirname(ancestor);
+    hops += 1;
   }
 
   if (!ancestor || !fs.existsSync(ancestor)) {

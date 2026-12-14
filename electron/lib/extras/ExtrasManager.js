@@ -1,14 +1,101 @@
+'use strict';
+
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const crypto = require('crypto');
 const { safeExtractZip } = require('./safeExtractZip');
 const DirectDownloader = require('./DirectDownloader');
+
+const SAFE_BINARY_NAME_RE = /^[A-Za-z0-9._-]+$/;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const MAX_MANIFEST_BYTES = 1 * 1024 * 1024;
+const DARWIN_SYSTEM_SYMLINK_PARENTS = new Set(['/var', '/tmp', '/etc']);
+const TRUSTED_DOWNLOAD_HOSTS = new Set([
+  'github.com',
+  'objects.githubusercontent.com',
+  'release-assets.githubusercontent.com',
+  'github-releases.githubusercontent.com',
+  'drive.google.com',
+  'drive.usercontent.google.com',
+]);
+
+function isFilesystemRoot(targetPath) {
+  const resolved = path.resolve(String(targetPath || ''));
+  return path.parse(resolved).root === resolved;
+}
+
+function isSymlinkPath(p) {
+  try {
+    return fs.lstatSync(p).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+function hasUnsafeParentDir(targetPath) {
+  let cur = path.dirname(path.resolve(targetPath));
+  while (true) {
+    if (!((process.platform === 'darwin' || os.type() === 'Darwin') && DARWIN_SYSTEM_SYMLINK_PARENTS.has(cur))) {
+      try {
+        const st = fs.lstatSync(cur);
+        if (st.isSymbolicLink() || !st.isDirectory()) return true;
+      } catch (err) {
+        if (!err || err.code !== 'ENOENT') return true;
+      }
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return false;
+}
+
+function isRegularNonSymlinkFile(p) {
+  try {
+    if (hasUnsafeParentDir(p)) return false;
+    const st = fs.lstatSync(p);
+    return !st.isSymbolicLink() && st.isFile();
+  } catch {
+    return false;
+  }
+}
+
+function isRegularNonSymlinkDir(p) {
+  try {
+    if (hasUnsafeParentDir(p)) return false;
+    const st = fs.lstatSync(p);
+    return !st.isSymbolicLink() && st.isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function assertTrustedExtrasDownloadUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || CONTROL_CHAR_RE.test(rawUrl) || !rawUrl.trim()) {
+    throw new Error('URL tải gói tài nguyên không hợp lệ.');
+  }
+  let u;
+  try {
+    u = new URL(rawUrl.trim());
+  } catch {
+    throw new Error('URL tải gói tài nguyên không hợp lệ.');
+  }
+  const host = u.hostname.toLowerCase();
+  if (u.protocol !== 'https:' || !TRUSTED_DOWNLOAD_HOSTS.has(host) || u.username || u.password) {
+    throw new Error('URL tải gói tài nguyên không thuộc nguồn tin cậy (HTTPS).');
+  }
+  return u.toString();
+}
 
 class ExtrasManager {
   /**
    * @param {string|null} [customDir] - Đường dẫn tùy biến (dành cho test hoặc ghi đè)
    */
   constructor(customDir = null) {
+    if (typeof customDir === 'string' && CONTROL_CHAR_RE.test(customDir)) {
+      throw new Error('Invalid extras directory path');
+    }
     this._customDir = customDir;
   }
 
@@ -35,7 +122,7 @@ class ExtrasManager {
   getStatus() {
     const extrasDir = this.getExtrasDir();
     const manifestPath = path.join(extrasDir, 'manifest.json');
-    if (!fs.existsSync(manifestPath)) {
+    if (isSymlinkPath(extrasDir) || hasUnsafeParentDir(extrasDir)) {
       return {
         installed: false,
         path: extrasDir,
@@ -45,13 +132,22 @@ class ExtrasManager {
     }
 
     try {
+      const st = fs.lstatSync(manifestPath);
+      if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_MANIFEST_BYTES) {
+        return {
+          installed: false,
+          path: extrasDir,
+          version: null,
+          components: { upscale: false, onnx: false },
+        };
+      }
       const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-      const hasUpscale = fs.existsSync(path.join(extrasDir, 'upscale'));
-      const hasOnnx = fs.existsSync(path.join(extrasDir, 'onnxruntime'));
+      const hasUpscale = isRegularNonSymlinkDir(path.join(extrasDir, 'upscale'));
+      const hasOnnx = isRegularNonSymlinkDir(path.join(extrasDir, 'onnxruntime'));
       return {
         installed: hasUpscale || hasOnnx,
         path: extrasDir,
-        version: manifest.version || '1.0.0',
+        version: (manifest && typeof manifest.version === 'string' ? manifest.version : null) || '1.0.0',
         components: {
           upscale: hasUpscale,
           onnx: hasOnnx,
@@ -73,17 +169,41 @@ class ExtrasManager {
    * @param {(progress: {phase: string, percent: number, detail?: string}) => void} [onProgress]
    */
   async installFromZip(zipPath, onProgress = () => {}) {
+    if (typeof zipPath !== 'string' || CONTROL_CHAR_RE.test(zipPath) || !zipPath.trim()) {
+      throw new Error('Đường dẫn tệp zip extras không hợp lệ.');
+    }
+    const cleanZipPath = zipPath.trim();
+    if (!isRegularNonSymlinkFile(cleanZipPath)) {
+      throw new Error('Đường dẫn tệp zip extras không hợp lệ hoặc là symlink.');
+    }
+    const progressCb = typeof onProgress === 'function' ? onProgress : () => {};
     const extrasDir = this.getExtrasDir();
-    if (!fs.existsSync(extrasDir)) {
+    if (hasUnsafeParentDir(extrasDir)) {
+      throw new Error('Refusing to install extras into symlinked or non-directory path');
+    }
+    let dirStat = null;
+    try {
+      dirStat = fs.lstatSync(extrasDir);
+    } catch (err) {
+      if (!err || err.code !== 'ENOENT') throw err;
+    }
+    if (dirStat) {
+      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+        throw new Error('Refusing to install extras into symlinked or non-directory path');
+      }
+    } else {
       fs.mkdirSync(extrasDir, { recursive: true });
+      if (!isRegularNonSymlinkDir(extrasDir)) {
+        throw new Error('Refusing to install extras into symlinked or non-directory path');
+      }
     }
 
-    onProgress({ phase: 'extracting', percent: 20, detail: 'Đang giải nén gói tài nguyên...' });
-    await safeExtractZip(zipPath, {
+    progressCb({ phase: 'extracting', percent: 20, detail: 'Đang giải nén gói tài nguyên...' });
+    await safeExtractZip(cleanZipPath, {
       dir: extrasDir,
       onProgress: (prog) => {
         const scaledPercent = Math.min(75, 20 + Math.round((prog.percent || 0) * 0.55));
-        onProgress({
+        progressCb({
           phase: 'extracting',
           percent: scaledPercent,
           detail: `Đang giải nén: ${prog.current}/${prog.total} tệp`,
@@ -93,22 +213,22 @@ class ExtrasManager {
 
     // chmod +x cho các binary trên unix (macOS / Linux)
     if (process.platform !== 'win32') {
-      onProgress({ phase: 'extracting', percent: 80, detail: 'Đang cấp quyền thực thi...' });
+      progressCb({ phase: 'extracting', percent: 80, detail: 'Đang cấp quyền thực thi...' });
       const upscaleDir = path.join(extrasDir, 'upscale');
-      if (fs.existsSync(upscaleDir)) {
+      if (isRegularNonSymlinkDir(upscaleDir)) {
         const files = fs.readdirSync(upscaleDir);
         for (const f of files) {
           const full = path.join(upscaleDir, f);
           try {
-            if (fs.statSync(full).isFile() && !f.endsWith('.bin') && !f.endsWith('.param')) {
-              fs.chmodSync(full, '755');
+            if (isRegularNonSymlinkFile(full) && !f.endsWith('.bin') && !f.endsWith('.param')) {
+              fs.chmodSync(full, 0o755);
             }
           } catch {}
         }
       }
     }
 
-    onProgress({ phase: 'ready', percent: 100, detail: 'Cài đặt hoàn tất!' });
+    progressCb({ phase: 'ready', percent: 100, detail: 'Cài đặt hoàn tất!' });
     return this.getStatus();
   }
 
@@ -135,14 +255,19 @@ class ExtrasManager {
    * @param {AbortSignal|null} [abortSignal]
    */
   async downloadAndInstall(overrideUrl = null, onProgress = () => {}, abortSignal = null) {
-    const url = overrideUrl || this.getDefaultDownloadUrl();
-    if (!url) throw new Error('Chưa cấu hình link tải gói tài nguyên cho hệ điều hành này.');
+    const rawUrl = overrideUrl || this.getDefaultDownloadUrl();
+    if (!rawUrl) throw new Error('Chưa cấu hình link tải gói tài nguyên cho hệ điều hành này.');
+    const url = assertTrustedExtrasDownloadUrl(rawUrl);
 
-    const tempZip = path.join(os.tmpdir(), `manga-crawler-extras-${Date.now()}.zip`);
-    onProgress({ phase: 'downloading', percent: 0, detail: 'Đang kết nối máy chủ tải gói tài nguyên...' });
+    const progressCb = typeof onProgress === 'function' ? onProgress : () => {};
+    const tempZip = path.join(
+      os.tmpdir(),
+      `manga-crawler-extras-${process.pid}-${crypto.randomBytes(6).toString('hex')}.zip`
+    );
+    progressCb({ phase: 'downloading', percent: 0, detail: 'Đang kết nối máy chủ tải gói tài nguyên...' });
 
     const progressHandler = (prog) => {
-      onProgress({
+      progressCb({
         phase: 'downloading',
         percent: prog.percent,
         receivedBytes: prog.receivedBytes,
@@ -152,12 +277,11 @@ class ExtrasManager {
       });
     };
 
-    await DirectDownloader.downloadDirectFile(url, tempZip, progressHandler, abortSignal);
-
     try {
-      return await this.installFromZip(tempZip, onProgress);
+      await DirectDownloader.downloadDirectFile(url, tempZip, progressHandler, abortSignal);
+      return await this.installFromZip(tempZip, progressCb);
     } finally {
-      try { fs.unlinkSync(tempZip); } catch {}
+      try { fs.rmSync(tempZip, { force: true }); } catch {}
     }
   }
 
@@ -167,10 +291,19 @@ class ExtrasManager {
    * @returns {string|null}
    */
   getUpscaleBinaryPath(binaryName) {
+    if (typeof binaryName !== 'string' || !binaryName || binaryName.includes('..') || !SAFE_BINARY_NAME_RE.test(binaryName)) {
+      return null;
+    }
+    const extrasDir = this.getExtrasDir();
+    if (isSymlinkPath(extrasDir) || hasUnsafeParentDir(extrasDir)) return null;
     const ext = process.platform === 'win32' ? '.exe' : '';
     const fullName = `${binaryName}${ext}`;
-    const p = path.join(this.getExtrasDir(), 'upscale', fullName);
-    return fs.existsSync(p) ? p : null;
+    const baseDir = path.resolve(extrasDir, 'upscale');
+    if (isSymlinkPath(baseDir)) return null;
+    const p = path.resolve(baseDir, fullName);
+    const rel = path.relative(baseDir, p);
+    if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return null;
+    return isRegularNonSymlinkFile(p) ? p : null;
   }
 
   /**
@@ -178,14 +311,17 @@ class ExtrasManager {
    * @returns {string|null}
    */
   getOnnxRuntimePath() {
-    const p = path.join(this.getExtrasDir(), 'onnxruntime');
-    if (!fs.existsSync(p)) return null;
+    const extrasDir = this.getExtrasDir();
+    if (isSymlinkPath(extrasDir) || hasUnsafeParentDir(extrasDir)) return null;
+    const p = path.join(extrasDir, 'onnxruntime');
+    if (!isRegularNonSymlinkDir(p)) return null;
 
     // Self-healing: Đảm bảo onnxruntime-common tồn tại trong onnxruntime/node_modules/onnxruntime-common
     // nếu người dùng trước đó đã cài gói zip cũ chưa có onnxruntime-common.
     try {
-      const commonInExtras = path.join(p, 'node_modules', 'onnxruntime-common');
-      if (!fs.existsSync(commonInExtras)) {
+      const nodeModulesDir = path.join(p, 'node_modules');
+      const commonInExtras = path.join(nodeModulesDir, 'onnxruntime-common');
+      if (!isSymlinkPath(nodeModulesDir) && !isSymlinkPath(commonInExtras) && !fs.existsSync(commonInExtras)) {
         let appCommonDir = null;
         try {
           const entry = require.resolve('onnxruntime-common');
@@ -204,9 +340,11 @@ class ExtrasManager {
           }
         } catch (_) {}
 
-        if (appCommonDir && fs.existsSync(appCommonDir)) {
-          fs.mkdirSync(path.dirname(commonInExtras), { recursive: true });
-          fs.cpSync(appCommonDir, commonInExtras, { recursive: true });
+        if (appCommonDir && isRegularNonSymlinkDir(appCommonDir)) {
+          fs.mkdirSync(nodeModulesDir, { recursive: true });
+          if (isRegularNonSymlinkDir(nodeModulesDir) && !isSymlinkPath(commonInExtras)) {
+            fs.cpSync(appCommonDir, commonInExtras, { recursive: true });
+          }
         }
       }
     } catch (_) {}
@@ -220,7 +358,22 @@ class ExtrasManager {
    */
   deleteExtras() {
     const extrasDir = this.getExtrasDir();
-    if (fs.existsSync(extrasDir)) {
+    if (!extrasDir || isFilesystemRoot(extrasDir) || path.resolve(extrasDir) === path.resolve(os.homedir())) {
+      throw new Error('Refusing to delete invalid, home, or root extras directory');
+    }
+    if (hasUnsafeParentDir(extrasDir)) {
+      throw new Error('Refusing to delete symlinked extras directory');
+    }
+    let st = null;
+    try {
+      st = fs.lstatSync(extrasDir);
+    } catch (err) {
+      if (!err || err.code !== 'ENOENT') throw err;
+    }
+    if (st && (st.isSymbolicLink() || !st.isDirectory())) {
+      throw new Error('Refusing to delete symlinked extras directory');
+    }
+    if (st && st.isDirectory()) {
       try {
         fs.rmSync(extrasDir, { recursive: true, force: true });
       } catch (err) {

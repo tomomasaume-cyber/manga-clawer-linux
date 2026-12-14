@@ -2,20 +2,53 @@
 
 const { toSharp } = require('./frame');
 
-const FORMAT_EXT = { jpg: '.jpg', png: '.png', webp: '.webp' };
+const FORMAT_EXT = Object.freeze(Object.assign(Object.create(null), {
+  jpg: '.jpg',
+  png: '.png',
+  webp: '.webp',
+}));
+const VALID_CHROMA = new Set(['4:4:4', '4:2:0']);
 
 function resolveOutputExt(srcExt, format) {
-  if (format && FORMAT_EXT[format]) return FORMAT_EXT[format];
-  const ext = String(srcExt || '.jpg');
-  return ext.startsWith('.') ? ext : `.${ext}`;
+  if (typeof format === 'string' && Object.prototype.hasOwnProperty.call(FORMAT_EXT, format)) {
+    return FORMAT_EXT[format];
+  }
+  if (typeof srcExt !== 'string') return '.jpg';
+  const trimmed = srcExt.trim();
+  if (!trimmed) return '.jpg';
+  const candidate = trimmed.startsWith('.') ? trimmed : `.${trimmed}`;
+  return /^\.[a-zA-Z0-9]{1,10}$/.test(candidate) ? candidate : '.jpg';
 }
 
 async function encodeFrame(
   frame,
-  { format = 'original', quality = 90, resizePercent = null, capToOriginalSize = true, chromaSubsampling } = {},
+  options = {},
   srcExt = '.jpg',
   originalSize = null
 ) {
+  if (
+    !frame ||
+    typeof frame !== 'object' ||
+    !frame.data ||
+    !frame.info ||
+    !Number.isFinite(frame.info.width) ||
+    frame.info.width <= 0 ||
+    !Number.isFinite(frame.info.height) ||
+    frame.info.height <= 0
+  ) {
+    throw new Error('INVALID_FRAME');
+  }
+
+  const opts = options && typeof options === 'object' ? options : {};
+  const format = opts.format ?? 'original';
+  const quality = opts.quality ?? 90;
+  const resizePercent = opts.resizePercent ?? null;
+  const capToOriginalSize = opts.capToOriginalSize ?? true;
+  const safeChroma =
+    typeof opts.chromaSubsampling === 'string' && VALID_CHROMA.has(opts.chromaSubsampling)
+      ? opts.chromaSubsampling
+      : undefined;
+
   const ext = resolveOutputExt(srcExt, format);
   const lower = ext.toLowerCase();
   const baseQ = Math.max(1, Math.min(100, Math.round(Number(quality) || 90)));
@@ -48,7 +81,7 @@ async function encodeFrame(
       if (frame.info.channels === 4) pipeline = pipeline.flatten({ background: { r: 255, g: 255, b: 255 } });
       const jpegOpts = { quality: q, mozjpeg: true };
       if (!isGrayscale) {
-        jpegOpts.chromaSubsampling = chromaSubsampling || (q >= 85 ? '4:4:4' : '4:2:0');
+        jpegOpts.chromaSubsampling = safeChroma || (q >= 85 ? '4:4:4' : '4:2:0');
       }
       pipeline = pipeline.jpeg(jpegOpts);
     }

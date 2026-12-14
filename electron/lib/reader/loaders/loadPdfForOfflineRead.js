@@ -1,10 +1,59 @@
+'use strict';
+
 const crypto = require('crypto');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
+
+const DARWIN_SYSTEM_SYMLINK_PARENTS = new Set(['/var', '/tmp', '/etc']);
+
+function hasUnsafeParentDir(targetPath) {
+  let cur = path.dirname(path.resolve(targetPath));
+  while (true) {
+    if (!((process.platform === 'darwin' || os.type() === 'Darwin') && DARWIN_SYSTEM_SYMLINK_PARENTS.has(cur))) {
+      try {
+        const st = fs.lstatSync(cur);
+        if (st.isSymbolicLink() || !st.isDirectory()) return true;
+      } catch (err) {
+        if (!err || err.code !== 'ENOENT') return true;
+      }
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return false;
+}
 const { loadOfflineMangaAtResolvedDir } = require('./loadOfflineMangaFromDisk');
 
 /** Thư mục con chứa các trang PDF đã render thành PNG. */
 const PDF_PAGES_FOLDER = '_pdf_pages';
+const MAX_PDF_PAGES = 2000;
+const MIN_PDF_SCALE = 0.5;
+const MAX_PDF_SCALE = 4.0;
+const MAX_PDF_BYTES = 2 * 1024 * 1024 * 1024;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+
+function hasControlChars(val) {
+  return typeof val === 'string' && CONTROL_CHAR_RE.test(val);
+}
+
+function isSymlinkSync(targetPath) {
+  try {
+    return fs.lstatSync(targetPath).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+function isUnsafeExistingDirSync(dirPath) {
+  try {
+    const st = fs.lstatSync(dirPath);
+    return st.isSymbolicLink() || !st.isDirectory();
+  } catch (err) {
+    return !err || err.code !== 'ENOENT';
+  }
+}
 
 function hash16(input) {
   return crypto.createHash('sha1').update(String(input)).digest('hex').slice(0, 16);
@@ -24,26 +73,54 @@ async function ensurePdfjsWorker() {
  * @param {string} pdfPath
  * @param {{ tempRoot: string, scale?: number, onProgress?: (extracted: number, total: number) => void }} opts
  */
-async function loadPdfFromFilePath(pdfPath, { tempRoot, scale = 2.0, onProgress }) {
-  const resolved = path.resolve(String(pdfPath || '').trim());
+async function loadPdfFromFilePath(pdfPath, opts) {
+  if (typeof pdfPath !== 'string' || hasControlChars(pdfPath) || !pdfPath.trim()) {
+    return { ok: false, error: 'Đường dẫn PDF trống.' };
+  }
+  const rawPath = pdfPath.trim();
+  const resolved = path.resolve(rawPath);
   const baseName = path.basename(resolved);
 
-  if (!resolved) return { ok: false, error: 'Đường dẫn PDF trống.' };
-  if (!fs.existsSync(resolved)) return { ok: false, error: `${baseName}: File not found.` };
+  const safeOpts = opts && typeof opts === 'object' ? opts : {};
+  if (typeof safeOpts.tempRoot !== 'string' || hasControlChars(safeOpts.tempRoot) || !safeOpts.tempRoot.trim()) {
+    return { ok: false, error: `${baseName}: Invalid temp directory.` };
+  }
+  const rawTempRoot = path.resolve(safeOpts.tempRoot.trim());
+  if (hasUnsafeParentDir(rawTempRoot) || isUnsafeExistingDirSync(rawTempRoot)) {
+    return { ok: false, error: `${baseName}: Invalid temp directory.` };
+  }
+  if (hasUnsafeParentDir(resolved)) {
+    return { ok: false, error: `${baseName}: Refusing PDF inside symlinked directory.` };
+  }
+  const rawScale = Number(safeOpts.scale);
+  const scale = Number.isFinite(rawScale) && rawScale > 0
+    ? Math.min(MAX_PDF_SCALE, Math.max(MIN_PDF_SCALE, rawScale))
+    : 2.0;
+  const onProgress = typeof safeOpts.onProgress === 'function' ? safeOpts.onProgress : undefined;
 
   let st;
-  try { st = fs.statSync(resolved); } catch (e) {
+  try { st = fs.lstatSync(resolved); } catch (e) {
+    if (e && e.code === 'ENOENT') return { ok: false, error: `${baseName}: File not found.` };
     return { ok: false, error: `${baseName}: ${String(e?.message || e)}` };
   }
-  if (!st.isFile()) return { ok: false, error: `${baseName}: Not a file.` };
+  if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_PDF_BYTES) {
+    return { ok: false, error: `${baseName}: Not a valid file.` };
+  }
   if (!resolved.toLowerCase().endsWith('.pdf')) return { ok: false, error: `${baseName}: Only .pdf files are supported.` };
 
   const titleHint = path.basename(resolved, path.extname(resolved));
-  const outDir = path.join(String(tempRoot || '').trim(), `${Date.now()}-${hash16(resolved)}`);
+  const outDir = path.join(rawTempRoot, `${Date.now()}-${hash16(resolved)}-${crypto.randomBytes(4).toString('hex')}`);
   const pagesDir = path.join(outDir, PDF_PAGES_FOLDER);
 
   try {
+    if (hasUnsafeParentDir(pagesDir)) {
+      throw new Error('Refusing symlinked or non-directory pages folder.');
+    }
     await fs.promises.mkdir(pagesDir, { recursive: true });
+    const pagesStat = await fs.promises.lstat(pagesDir);
+    if (hasUnsafeParentDir(pagesDir) || pagesStat.isSymbolicLink() || !pagesStat.isDirectory()) {
+      throw new Error('Refusing symlinked or non-directory pages folder.');
+    }
 
     await ensurePdfjsWorker();
     // Internal renderer — see electron/lib/shared/pdfToPng.js (the
@@ -73,6 +150,10 @@ async function loadPdfFromFilePath(pdfPath, { tempRoot, scale = 2.0, onProgress 
       try { await fs.promises.rm(outDir, { recursive: true, force: true }); } catch { /* */ }
       return { ok: false, error: `${baseName}: No pages found in PDF.` };
     }
+    if (totalPages > MAX_PDF_PAGES) {
+      try { await fs.promises.rm(outDir, { recursive: true, force: true }); } catch { /* */ }
+      return { ok: false, error: `${baseName}: PDF exceeds maximum allowed page count (${MAX_PDF_PAGES}).` };
+    }
 
     onProgress?.(0, totalPages);
 
@@ -87,7 +168,7 @@ async function loadPdfFromFilePath(pdfPath, { tempRoot, scale = 2.0, onProgress 
       });
       if (pages[0]?.content) {
         const fileName = `${String(i).padStart(3, '0')}.png`;
-        await fs.promises.writeFile(path.join(pagesDir, fileName), pages[0].content);
+        await fs.promises.writeFile(path.join(pagesDir, fileName), pages[0].content, { flag: 'wx', mode: 0o600 });
       }
       onProgress?.(i, totalPages);
     }
@@ -122,8 +203,15 @@ async function loadPdfFromFilePath(pdfPath, { tempRoot, scale = 2.0, onProgress 
  * the caller can fall back to the legacy render-to-disk pipeline.
  */
 async function loadPdfFromFilePathStreaming(pdfPath, opts = {}) {
+  if (typeof pdfPath !== 'string' || hasControlChars(pdfPath) || !pdfPath.trim()) {
+    return { ok: false, error: 'Đường dẫn PDF trống.' };
+  }
+  if (isSymlinkSync(path.resolve(pdfPath.trim())) || hasUnsafeParentDir(path.resolve(pdfPath.trim()))) {
+    return { ok: false, error: 'Không hỗ trợ file PDF symlink.' };
+  }
+  const safeOpts = opts && typeof opts === 'object' ? opts : {};
   const { openSession } = require('../pdfSessionService');
-  const session = await openSession(pdfPath, opts);
+  const session = await openSession(pdfPath, safeOpts);
   if (session.ok) {
     return {
       ok: true,
@@ -136,4 +224,11 @@ async function loadPdfFromFilePathStreaming(pdfPath, opts = {}) {
   return { ok: false, error: session.error || 'Không mở được PDF.' };
 }
 
-module.exports = { loadPdfFromFilePath, loadPdfFromFilePathStreaming, PDF_PAGES_FOLDER };
+module.exports = {
+  loadPdfFromFilePath,
+  loadPdfFromFilePathStreaming,
+  PDF_PAGES_FOLDER,
+  MAX_PDF_PAGES,
+  MIN_PDF_SCALE,
+  MAX_PDF_SCALE,
+};

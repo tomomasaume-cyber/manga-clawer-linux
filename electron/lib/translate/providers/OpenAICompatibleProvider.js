@@ -1,3 +1,5 @@
+'use strict';
+
 /**
  * OpenAICompatibleProvider — Endpoint tương thích OpenAI.
  *
@@ -10,6 +12,70 @@ const { BaseProvider } = require('./index');
 const logger = require('../../shared/logger');
 
 const BATCH_SIZE = 25; // Chuẩn Koharu: Gom toàn bộ hội thoại trên trang để LLM nắm trọn ngữ cảnh
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const MAX_KEY_LEN = 512;
+const MAX_RESPONSE_BYTES = 10 * 1024 * 1024;
+const MAX_BODY_BYTES = 15 * 1024 * 1024;
+const DISALLOWED_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function isBlockedMetadataOrUnspecifiedHost(hostname) {
+  let h = String(hostname || '').trim().toLowerCase();
+  if (!h) return true;
+  if (h.startsWith('[') && h.endsWith(']')) h = h.slice(1, -1);
+  if (
+    h === '0.0.0.0' ||
+    h === '::' ||
+    h === '0:0:0:0:0:0:0:0' ||
+    h === 'metadata.google.internal' ||
+    h === 'metadata.goog' ||
+    h === 'metadata.azure.internal' ||
+    h === '100.100.100.200'
+  ) {
+    return true;
+  }
+  if (h.startsWith('169.254.') || /^fe[89ab][0-9a-f]?:/i.test(h)) return true;
+  if (h.startsWith('::ffff:')) {
+    const rest = h.slice(7);
+    if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(rest)) {
+      return rest === '0.0.0.0' || rest.startsWith('169.254.') || rest === '100.100.100.200';
+    }
+    const hexMatch = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(rest);
+    if (hexMatch) {
+      const hi = parseInt(hexMatch[1], 16);
+      const lo = parseInt(hexMatch[2], 16);
+      const a = (hi >> 8) & 0xff;
+      const b = hi & 0xff;
+      const c = (lo >> 8) & 0xff;
+      const d = lo & 0xff;
+      if ((a === 169 && b === 254) || (a === 0 && b === 0 && c === 0 && d === 0) || (a === 100 && b === 100 && c === 100 && d === 200)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function validateEndpointUrl(rawEndpoint) {
+  if (typeof rawEndpoint !== 'string' || CONTROL_CHAR_RE.test(rawEndpoint)) {
+    return { valid: false, error: 'Endpoint URL không hợp lệ' };
+  }
+  let parsed;
+  try {
+    parsed = new URL(rawEndpoint.trim());
+  } catch {
+    return { valid: false, error: 'Endpoint URL không hợp lệ' };
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { valid: false, error: `Giao thức Endpoint không được hỗ trợ: ${parsed.protocol}` };
+  }
+  if (parsed.username || parsed.password) {
+    return { valid: false, error: 'Endpoint không được chứa thông tin đăng nhập nhúng' };
+  }
+  if (isBlockedMetadataOrUnspecifiedHost(parsed.hostname)) {
+    return { valid: false, error: 'Endpoint trỏ đến địa chỉ metadata nội bộ không được phép' };
+  }
+  return { valid: true, url: parsed };
+}
 
 /**
  * Từ điển SFX & từ tượng thanh, tượng hình, thán từ manga phổ biến.
@@ -107,18 +173,40 @@ class OpenAICompatibleProvider extends BaseProvider {
   get name() { return 'Local LLM / OpenAI Compatible'; }
   get id() { return 'openai_compatible'; }
   get requiresApiKey() {
-    const ep = this._getEndpoint();
-    return !ep.includes('localhost') && !ep.includes('127.0.0.1');
+    try {
+      const hostname = new URL(this._getEndpoint()).hostname.toLowerCase();
+      const isLocal = hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1' || hostname === '[::1]';
+      return !isLocal;
+    } catch {
+      return true;
+    }
   }
   get hasFreeOption() { return true; }
   get supportsOCR() { return false; }
 
-  _getEndpoint() { return (this.config.endpoint || 'http://localhost:11434/v1').replace(/\/$/, ''); }
+  _getEndpoint() { return String(this.config.endpoint || 'http://localhost:11434/v1').trim().replace(/\/$/, ''); }
 
   _parseKeys() {
     const raw = this.config.key || this.config.apiKey || this.config.credential || '';
-    if (Array.isArray(raw)) return raw.filter(Boolean);
-    return String(raw).split(/[\r\n,]+/).map((k) => k.trim()).filter(Boolean);
+    if (Array.isArray(raw)) {
+      return raw
+        .filter((k) => typeof k === 'string' && !CONTROL_CHAR_RE.test(k))
+        .map((k) => k.trim())
+        .filter((k) => Boolean(k) && k.length <= MAX_KEY_LEN);
+    }
+    return String(raw)
+      .split(/[\r\n,]+/)
+      .map((k) => k.trim())
+      .filter((k) => Boolean(k) && !CONTROL_CHAR_RE.test(k) && k.length <= MAX_KEY_LEN);
+  }
+
+  _redactSecrets(text, activeKey = '') {
+    let out = String(text || '').replace(/(Bearer\s+)\S+/gi, '$1[REDACTED]');
+    const secrets = [activeKey, ...this._parseKeys()].filter((s) => s && s !== 'ollama');
+    for (const s of secrets) {
+      out = out.split(s).join('[REDACTED]');
+    }
+    return out;
   }
 
   _getApiKey() {
@@ -137,7 +225,11 @@ class OpenAICompatibleProvider extends BaseProvider {
   _getModel() { return this.config.model || 'qwen2.5:7b'; }
 
   async translate(regions, sourceLang, targetLang, customPrompt) {
-    if (!regions || regions.length === 0) return [];
+    if (!Array.isArray(regions) || regions.length === 0) return [];
+    const epCheck = validateEndpointUrl(this._getEndpoint());
+    if (!epCheck.valid) {
+      throw new Error(epCheck.error);
+    }
 
     const langNames = { ja: 'Japanese', zh: 'Chinese', ko: 'Korean', en: 'English', vi: 'Vietnamese', auto: 'Japanese' };
     const srcName = langNames[sourceLang] || sourceLang;
@@ -176,28 +268,30 @@ class OpenAICompatibleProvider extends BaseProvider {
     ].join('\n'));
 
     // Lượt 1: Gửi toàn trang (BATCH_SIZE = 25) để LLM local có đầy đủ ngữ cảnh câu chuyện
+    const validRegions = regions.filter((r) => r && typeof r === 'object');
     const allTranslations = new Map();
     let lastError = null;
 
-    for (let i = 0; i < regions.length; i += BATCH_SIZE) {
-      const batch = regions.slice(i, i + BATCH_SIZE);
+    for (let i = 0; i < validRegions.length; i += BATCH_SIZE) {
+      const batch = validRegions.slice(i, i + BATCH_SIZE);
       const segments = batch.map((r) => ({ id: r.index, text: r.text }));
 
       try {
         const batchMap = await this._translateBatch(segments, systemPrompt, isTargetVi);
         for (const [id, transText] of batchMap) {
-          const orig = regions.find((r) => r.index === id)?.text || '';
+          const orig = validRegions.find((r) => r.index === id)?.text || '';
           allTranslations.set(id, this._cleanTranslatedText(transText, orig));
         }
       } catch (err) {
         lastError = err;
-        logger.warn(`[OpenAICompatibleProvider] Lỗi dịch batch ${Math.floor(i / BATCH_SIZE) + 1}: ${err.message}`);
+        logger.warn(`[OpenAICompatibleProvider] Lỗi dịch batch ${Math.floor(i / BATCH_SIZE) + 1}: ${this._redactSecrets(err.message)}`);
       }
     }
 
     // Helper kiểm tra câu chưa được dịch hoặc còn sót chữ Nhật/Hán
     const CJK_REGEX = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]/;
     const isUnresolved = (r) => {
+      if (!r || typeof r !== 'object') return false;
       const t = allTranslations.get(r.index);
       if (!t || typeof t !== 'string' || !t.trim()) return true;
       if (t.trim().toLowerCase() === (r.text || '').trim().toLowerCase()) return true;
@@ -206,7 +300,7 @@ class OpenAICompatibleProvider extends BaseProvider {
     };
 
     // --- TẦNG RETRY 1: Tự động gom toàn bộ các câu thiếu/sót để retry theo batch ---
-    let missing = regions.filter(isUnresolved);
+    let missing = validRegions.filter(isUnresolved);
     if (missing.length > 0) {
       logger.info(`[OpenAICompatibleProvider] Phát hiện ${missing.length}/${regions.length} câu chưa dịch hoặc sót chữ, tự động Auto-Retry Pass 1...`);
       const retryPrompt = isTargetVi ? [
@@ -233,7 +327,7 @@ class OpenAICompatibleProvider extends BaseProvider {
     }
 
     // --- TẦNG RETRY 2: Chế độ cứu cánh 1-by-1 cho các câu cứng đầu cuối cùng ---
-    missing = regions.filter(isUnresolved);
+    missing = validRegions.filter(isUnresolved);
     if (missing.length > 0) {
       logger.info(`[OpenAICompatibleProvider] Còn ${missing.length} câu chưa dịch thành công, kích hoạt chế độ cứu cánh dịch đơn lẻ 1-by-1...`);
       for (const r of missing) {
@@ -258,7 +352,7 @@ class OpenAICompatibleProvider extends BaseProvider {
     }
 
     // --- TẦNG RETRY 3: SFX Auto-Vietnamize & Từ tượng thanh / thán từ manga ---
-    missing = regions.filter(isUnresolved);
+    missing = validRegions.filter(isUnresolved);
     if (missing.length > 0 && isTargetVi) {
       logger.info(`[OpenAICompatibleProvider] Tầng 3: Tự động việt hoá SFX / từ tượng thanh cho ${missing.length} câu còn lại...`);
       for (const r of missing) {
@@ -299,11 +393,14 @@ class OpenAICompatibleProvider extends BaseProvider {
       }
     }
 
-    if (allTranslations.size === 0 && regions.length > 0 && lastError) {
+    if (allTranslations.size === 0 && validRegions.length > 0 && lastError) {
       throw lastError;
     }
 
     return regions.map((r) => {
+      if (!r || typeof r !== 'object') {
+        return { index: undefined, translatedText: '' };
+      }
       let trans = allTranslations.get(r.index);
       if (isTargetVi && (!trans || CJK_REGEX.test(trans))) {
         trans = this._fallbackVietnamize(r.text);
@@ -320,9 +417,14 @@ class OpenAICompatibleProvider extends BaseProvider {
    */
   _lookupSfxDictionary(text) {
     if (!text || typeof text !== 'string') return null;
-    const clean = text.trim().replace(/[\s!?….,:;〜~ー・「」『』()（）]/g, '');
-    if (MANGA_SFX_DICTIONARY[clean]) return MANGA_SFX_DICTIONARY[clean];
-    if (MANGA_SFX_DICTIONARY[text.trim()]) return MANGA_SFX_DICTIONARY[text.trim()];
+    const trimmed = text.trim();
+    const clean = trimmed.replace(/[\s!?….,:;〜~ー・「」『』()（）]/g, '');
+    if (clean && Object.prototype.hasOwnProperty.call(MANGA_SFX_DICTIONARY, clean)) {
+      return MANGA_SFX_DICTIONARY[clean];
+    }
+    if (trimmed && Object.prototype.hasOwnProperty.call(MANGA_SFX_DICTIONARY, trimmed)) {
+      return MANGA_SFX_DICTIONARY[trimmed];
+    }
     for (const [k, v] of Object.entries(MANGA_SFX_DICTIONARY)) {
       if (clean === k || clean.includes(k) || text.includes(k)) {
         return v;
@@ -357,6 +459,12 @@ class OpenAICompatibleProvider extends BaseProvider {
   }
 
   async _translateBatch(segments, systemPrompt, isTargetVi = false) {
+    const endpoint = this._getEndpoint();
+    const epCheck = validateEndpointUrl(endpoint);
+    if (!epCheck.valid) {
+      throw new Error(epCheck.error);
+    }
+
     const translationMap = new Map();
     let currentModel = this._getModel();
     let response;
@@ -366,7 +474,7 @@ class OpenAICompatibleProvider extends BaseProvider {
         ? { instruction: `Dịch ${segments.length} câu thoại sau sang tiếng Việt tự nhiên (100% tiếng Việt, không dùng chữ Hán/Trung/Hàn):`, segments }
         : { segments };
 
-      return await axios.post(`${this._getEndpoint()}/chat/completions`, {
+      return await axios.post(`${endpoint}/chat/completions`, {
         model: modelName,
         messages: [
           { role: 'system', content: systemPrompt },
@@ -380,6 +488,9 @@ class OpenAICompatibleProvider extends BaseProvider {
           'Content-Type': 'application/json',
         },
         timeout: 120_000,
+        maxRedirects: 0,
+        maxContentLength: MAX_RESPONSE_BYTES,
+        maxBodyLength: MAX_BODY_BYTES,
       });
     };
 
@@ -404,7 +515,11 @@ class OpenAICompatibleProvider extends BaseProvider {
       parsed = JSON.parse(cleaned);
     } catch {
       const match = rawContent.match(/\{[\s\S]*\}/) || rawContent.match(/\[[\s\S]*\]/);
-      parsed = match ? JSON.parse(match[0]) : {};
+      try {
+        parsed = match ? JSON.parse(match[0]) : {};
+      } catch {
+        parsed = {};
+      }
     }
 
     // Xử lý các biến thể format JSON từ các model khác nhau
@@ -416,8 +531,9 @@ class OpenAICompatibleProvider extends BaseProvider {
     } else if (parsed && typeof parsed === 'object') {
       // Trường hợp model trả về object { "0": "text", "1": "text" }
       for (const [k, v] of Object.entries(parsed)) {
+        if (DISALLOWED_KEYS.has(k) || !/^\d+$/.test(k)) continue;
         const numId = Number(k);
-        if (!isNaN(numId) && typeof v === 'string') {
+        if (Number.isFinite(numId) && typeof v === 'string') {
           list.push({ id: numId, text: v });
         }
       }
@@ -475,16 +591,28 @@ class OpenAICompatibleProvider extends BaseProvider {
 
   async testConnection() {
     const endpoint = this._getEndpoint();
+    const epCheck = validateEndpointUrl(endpoint);
+    if (!epCheck.valid) {
+      return { success: false, error: epCheck.error };
+    }
     const model = this._getModel();
     const { formatProviderError } = require('./index');
+
+    const activeKey = this._getApiKey();
+    const requestBounds = {
+      maxRedirects: 0,
+      maxContentLength: MAX_RESPONSE_BYTES,
+      maxBodyLength: MAX_BODY_BYTES,
+    };
 
     // 1. Kiểm tra máy chủ có online không (hỗ trợ /models hoặc Ollama /api/tags)
     let isServerOnline = false;
     let serverCheckErr = null;
     try {
       const res = await axios.get(`${endpoint}/models`, {
-        headers: { 'Authorization': `Bearer ${this._getApiKey()}` },
+        headers: { 'Authorization': `Bearer ${activeKey}` },
         timeout: 6_000,
+        ...requestBounds,
       });
       if (res && res.status === 200) isServerOnline = true;
     } catch (err) {
@@ -492,7 +620,7 @@ class OpenAICompatibleProvider extends BaseProvider {
       if (endpoint.includes('11434')) {
         try {
           const rootUrl = endpoint.replace(/\/v1\/?$/, '');
-          const tagsRes = await axios.get(`${rootUrl}/api/tags`, { timeout: 6_000 });
+          const tagsRes = await axios.get(`${rootUrl}/api/tags`, { timeout: 6_000, ...requestBounds });
           if (tagsRes && tagsRes.status === 200) isServerOnline = true;
         } catch (_) {}
       }
@@ -507,14 +635,18 @@ class OpenAICompatibleProvider extends BaseProvider {
           max_tokens: 5,
         }, {
           headers: {
-            'Authorization': `Bearer ${this._getApiKey()}`,
+            'Authorization': `Bearer ${activeKey}`,
             'Content-Type': 'application/json',
           },
           timeout: 15_000,
+          ...requestBounds,
         });
         return { success: true };
       } catch (innerErr) {
-        return { success: false, error: formatProviderError(innerErr || serverCheckErr, { model }) };
+        return {
+          success: false,
+          error: this._redactSecrets(formatProviderError(innerErr || serverCheckErr, { model }), activeKey),
+        };
       }
     }
 
@@ -527,14 +659,18 @@ class OpenAICompatibleProvider extends BaseProvider {
           max_tokens: 5,
         }, {
           headers: {
-            'Authorization': `Bearer ${this._getApiKey()}`,
+            'Authorization': `Bearer ${activeKey}`,
             'Content-Type': 'application/json',
           },
           timeout: 15_000,
+          ...requestBounds,
         });
         return { success: true };
       } catch (chatErr) {
-        return { success: false, error: formatProviderError(chatErr, { model }) };
+        return {
+          success: false,
+          error: this._redactSecrets(formatProviderError(chatErr, { model }), activeKey),
+        };
       }
     }
 

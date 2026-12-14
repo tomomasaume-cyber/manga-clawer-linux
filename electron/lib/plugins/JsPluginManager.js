@@ -12,14 +12,136 @@
  * - Track usage statistics
  */
 
+'use strict';
+
 const fs = require('fs').promises;
 const path = require('path');
+const crypto = require('crypto');
 const { app, dialog } = require('electron');
 const https = require('https');
 const AdmZip = require('adm-zip');
 const logger = require('../shared/logger');
 const PluginValidator = require('./PluginValidator');
 const JsPluginConnector = require('./JsPluginConnector');
+
+const SAFE_PLUGIN_ID_RE = /^[a-z0-9_-]{1,128}$/;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const MAX_PATH_LENGTH = 4096;
+const MAX_URL_LENGTH = 4096;
+const MAX_PLUGIN_BYTES = 2 * 1024 * 1024;
+const MAX_BACKUP_ZIP_BYTES = 50 * 1024 * 1024;
+const MAX_BACKUP_ENTRIES = 200;
+const DOWNLOAD_TIMEOUT_MS = 15000;
+
+function isSafeAbsPath(raw) {
+  if (typeof raw !== 'string' || CONTROL_CHAR_RE.test(raw)) return false;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > MAX_PATH_LENGTH) return false;
+  return path.isAbsolute(trimmed);
+}
+
+async function isSymlinkOnDisk(targetPath) {
+  try {
+    const st = await fs.lstat(targetPath);
+    return st.isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+async function isSafeRegularDirAsync(dirPath) {
+  try {
+    const st = await fs.lstat(dirPath);
+    return !st.isSymbolicLink() && st.isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+async function ensureSafeDirAsync(dirPath, errorMessage) {
+  try {
+    const st = await fs.lstat(dirPath);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(errorMessage);
+    }
+  } catch (err) {
+    if (!err || err.code !== 'ENOENT') throw err;
+    await fs.mkdir(dirPath, { recursive: true });
+  }
+  if (!(await isSafeRegularDirAsync(dirPath))) {
+    throw new Error(errorMessage);
+  }
+}
+
+function parseIpv4Octets(hostname) {
+  const parts = hostname.split('.');
+  if (parts.length !== 4) return null;
+  const octets = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const n = Number(part);
+    if (!Number.isInteger(n) || n < 0 || n > 255) return null;
+    octets.push(n);
+  }
+  return octets;
+}
+
+function isBlockedIpv4Octets(octets) {
+  if (!octets) return false;
+  const [a, b] = octets;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a >= 224) return true;
+  return false;
+}
+
+function isBlockedHost(hostname) {
+  const host = String(hostname || '').replace(/^\[|\]$/g, '').toLowerCase();
+  if (!host) return true;
+  if (host === 'localhost' || host.endsWith('.localhost')) return true;
+  if (host === 'metadata.google.internal' || host === 'metadata.goog') return true;
+  const v4 = parseIpv4Octets(host);
+  if (v4) return isBlockedIpv4Octets(v4);
+  if (host === '::1' || host === '::' || host === '0:0:0:0:0:0:0:1' || host === '0:0:0:0:0:0:0:0') {
+    return true;
+  }
+  if (/^f[cd][0-9a-f]{2}:/i.test(host) || /^fe[89ab][0-9a-f]:/i.test(host)) {
+    return true;
+  }
+  if (host.startsWith('::ffff:')) {
+    const tail = host.slice('::ffff:'.length);
+    const mappedV4 = parseIpv4Octets(tail);
+    if (mappedV4) return isBlockedIpv4Octets(mappedV4);
+    const hexMatch = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(tail);
+    if (hexMatch) {
+      const hi = parseInt(hexMatch[1], 16);
+      const lo = parseInt(hexMatch[2], 16);
+      return isBlockedIpv4Octets([(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff]);
+    }
+    return true;
+  }
+  return false;
+}
+
+function isSafePublicHttpsUrl(raw) {
+  if (typeof raw !== 'string' || CONTROL_CHAR_RE.test(raw)) return false;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > MAX_URL_LENGTH) return false;
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'https:') return false;
+  if (parsed.username || parsed.password) return false;
+  if (isBlockedHost(parsed.hostname)) return false;
+  return true;
+}
 
 class JsPluginManager {
   constructor() {
@@ -38,7 +160,13 @@ class JsPluginManager {
 
   async _loadDeletedPluginRegistry(pluginsDir) {
     try {
-      const raw = await fs.readFile(path.join(pluginsDir, this._deletedRegistryFileName), 'utf8');
+      const registryPath = path.join(pluginsDir, this._deletedRegistryFileName);
+      const st = await fs.lstat(registryPath);
+      if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_PLUGIN_BYTES) {
+        this._deletedPluginIds = new Set();
+        return;
+      }
+      const raw = await fs.readFile(registryPath, 'utf8');
       const parsed = JSON.parse(raw);
       const ids = Array.isArray(parsed?.ids) ? parsed.ids : [];
       this._deletedPluginIds = new Set(ids.map((id) => String(id || '').trim()).filter(Boolean));
@@ -49,18 +177,72 @@ class JsPluginManager {
 
   async _persistDeletedPluginRegistry(pluginsDir) {
     try {
-      await fs.mkdir(pluginsDir, { recursive: true });
       const payload = {
         updatedAt: new Date().toISOString(),
         ids: [...this._deletedPluginIds].sort(),
       };
-      await fs.writeFile(
+      await this._writeFileAtomic(
         path.join(pluginsDir, this._deletedRegistryFileName),
         JSON.stringify(payload, null, 2),
-        'utf8',
       );
     } catch (e) {
       logger.warn('[JsPluginManager] Failed to persist deleted plugin registry:', e);
+    }
+  }
+
+  _isSafePluginId(pluginId) {
+    if (typeof pluginId !== 'string' || CONTROL_CHAR_RE.test(pluginId)) return false;
+    const trimmed = pluginId.trim();
+    if (!trimmed || FORBIDDEN_KEYS.has(trimmed)) return false;
+    return SAFE_PLUGIN_ID_RE.test(trimmed);
+  }
+
+  _assertSafePluginId(pluginId) {
+    if (!this._isSafePluginId(pluginId)) {
+      throw new Error('Invalid pluginId');
+    }
+    return pluginId.trim();
+  }
+
+  _resolveSafePluginPath(pluginsDir, fileName) {
+    const rootAbs = path.resolve(pluginsDir);
+    const targetAbs = path.resolve(rootAbs, fileName);
+    const rel = path.relative(rootAbs, targetAbs);
+    if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || rel.startsWith('../') || path.isAbsolute(rel)) {
+      throw new Error('Invalid plugin path');
+    }
+    return targetAbs;
+  }
+
+  async _safeUnlinkRegularFile(targetPath) {
+    const st = await fs.lstat(targetPath);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      throw new Error('Refusing to unlink non-regular or symlinked plugin file');
+    }
+    await fs.unlink(targetPath);
+  }
+
+  async _writeFileAtomic(targetPath, content) {
+    const targetDir = path.dirname(targetPath);
+    await ensureSafeDirAsync(targetDir, 'Refusing to write plugin file via symlink or non-directory');
+    if (await isSymlinkOnDisk(targetPath)) {
+      throw new Error('Refusing to write plugin file via symlink');
+    }
+    const suffix = `${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
+    const tmpPath = `${targetPath}.tmp-${suffix}`;
+    try {
+      await fs.writeFile(tmpPath, content, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+      if (await isSymlinkOnDisk(targetPath) || !(await isSafeRegularDirAsync(targetDir))) {
+        throw new Error('Refusing to write plugin file via symlink or non-directory');
+      }
+      await fs.rename(tmpPath, targetPath);
+    } catch (err) {
+      try {
+        await fs.unlink(tmpPath);
+      } catch {
+        /* ignore cleanup error */
+      }
+      throw err;
     }
   }
 
@@ -87,7 +269,13 @@ class JsPluginManager {
 
   /** Sidecar JSON next to each `.js` — persists sourceUrl, flags, stats (parity with mobile prefs). */
   _pluginSidecarPath(pluginsDir, pluginId) {
-    return path.join(pluginsDir, `${pluginId}${this._pluginMetaSuffix}`);
+    const id = this._assertSafePluginId(pluginId);
+    return this._resolveSafePluginPath(pluginsDir, `${id}${this._pluginMetaSuffix}`);
+  }
+
+  _pluginFilePath(pluginsDir, pluginId) {
+    const id = this._assertSafePluginId(pluginId);
+    return this._resolveSafePluginPath(pluginsDir, `${id}.js`);
   }
 
   _defaultStats() {
@@ -146,7 +334,7 @@ class JsPluginManager {
     const pluginsDir = await this._getPluginsDirectory();
     
     try {
-      await fs.mkdir(pluginsDir, { recursive: true });
+      await ensureSafeDirAsync(pluginsDir, 'Refusing to use symlinked or non-directory plugins directory');
     } catch (e) {
       logger.error('[JsPluginManager] Failed to create plugins directory:', e);
       return;
@@ -191,7 +379,15 @@ class JsPluginManager {
       return { success: false, errorMessage: 'No file selected.' };
     }
 
-    const filePath = result.filePaths[0];
+    const rawPath = result.filePaths[0];
+    if (!isSafeAbsPath(rawPath) || path.extname(rawPath.trim()).toLowerCase() !== '.js') {
+      return { success: false, errorMessage: 'Đường dẫn file plugin không hợp lệ.' };
+    }
+    const filePath = rawPath.trim();
+    const st = await fs.lstat(filePath);
+    if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_PLUGIN_BYTES) {
+      return { success: false, errorMessage: 'File plugin không hợp lệ hoặc vượt quá giới hạn kích thước.' };
+    }
     const source = await fs.readFile(filePath, 'utf8');
     return this._importSource(source);
   }
@@ -202,12 +398,19 @@ class JsPluginManager {
    * @returns {Promise<Object>} Import result
    */
   async importFromUrl(url) {
-    const trimmedUrl = this._resolveRawUrl(url.trim());
-    
-    if (!trimmedUrl.startsWith('https://')) {
+    if (typeof url !== 'string' || CONTROL_CHAR_RE.test(url) || !url.trim()) {
       return {
         success: false,
-        errorMessage: 'Chỉ hỗ trợ URL HTTPS. Ví dụ: https://gist.githubusercontent.com/.../raw'
+        errorMessage: 'URL không hợp lệ.',
+      };
+    }
+
+    const trimmedUrl = this._resolveRawUrl(url.trim());
+
+    if (!isSafePublicHttpsUrl(trimmedUrl)) {
+      return {
+        success: false,
+        errorMessage: 'Chỉ hỗ trợ URL HTTPS công khai hợp lệ. Ví dụ: https://gist.githubusercontent.com/.../raw'
       };
     }
 
@@ -243,28 +446,72 @@ class JsPluginManager {
    * Download file from HTTPS URL
    */
   _downloadFile(url) {
+    if (!isSafePublicHttpsUrl(url)) {
+      return Promise.reject(new Error('URL plugin không hợp lệ hoặc thuộc địa chỉ nội bộ.'));
+    }
     return new Promise((resolve, reject) => {
-      https.get(url, {
+      let settled = false;
+      const fail = (err) => {
+        if (settled) return;
+        settled = true;
+        reject(err instanceof Error ? err : new Error(String(err || 'Download failed')));
+      };
+      const succeed = (text) => {
+        if (settled) return;
+        settled = true;
+        resolve(text);
+      };
+
+      const req = https.get(url, {
         headers: {
           'Accept': 'application/javascript, text/javascript, text/plain, */*',
           'User-Agent': 'MangaCrawlerApp/1.0'
         }
       }, (res) => {
         if (res.statusCode < 200 || res.statusCode >= 300) {
-          reject(new Error(`HTTP ${res.statusCode}: Không tải được file plugin.`));
+          res.resume?.();
+          fail(new Error(`HTTP ${res.statusCode}: Không tải được file plugin.`));
           return;
         }
 
         const contentType = (res.headers['content-type'] || '').toLowerCase();
         if (contentType.includes('text/html') || contentType.includes('application/xhtml')) {
-          reject(new Error('URL trả về trang HTML thay vì file JS.'));
+          res.resume?.();
+          fail(new Error('URL trả về trang HTML thay vì file JS.'));
           return;
         }
 
-        let data = '';
-        res.on('data', chunk => data += chunk);
-        res.on('end', () => resolve(data));
-      }).on('error', reject);
+        const contentLength = Number(res.headers['content-length']);
+        if (Number.isFinite(contentLength) && contentLength > MAX_PLUGIN_BYTES) {
+          res.resume?.();
+          req.destroy?.();
+          fail(new Error(`Plugin vượt quá giới hạn kích thước (${MAX_PLUGIN_BYTES} bytes).`));
+          return;
+        }
+
+        const chunks = [];
+        let totalBytes = 0;
+        res.on('data', (chunk) => {
+          if (settled) return;
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          totalBytes += buf.length;
+          if (totalBytes > MAX_PLUGIN_BYTES) {
+            req.destroy?.();
+            fail(new Error(`Plugin vượt quá giới hạn kích thước (${MAX_PLUGIN_BYTES} bytes).`));
+            return;
+          }
+          chunks.push(buf);
+        });
+        res.on('error', fail);
+        res.on('end', () => succeed(Buffer.concat(chunks).toString('utf8')));
+      });
+
+      req.on('error', fail);
+      req.setTimeout?.(DOWNLOAD_TIMEOUT_MS, () => {
+        const timeoutErr = new Error('Hết thời gian chờ tải plugin.');
+        req.destroy?.(timeoutErr);
+        fail(timeoutErr);
+      });
     });
   }
 
@@ -272,23 +519,37 @@ class JsPluginManager {
    * Convert common hosting URLs to raw equivalents
    */
   _resolveRawUrl(url) {
+    const trimmed = typeof url === 'string' ? url.trim() : '';
+    if (!trimmed) return '';
+    let parsed;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      return trimmed;
+    }
+    if (parsed.protocol !== 'https:') {
+      return trimmed;
+    }
+
     // GitHub Gist page → raw
-    if (url.includes('gist.github.com/') && !url.includes('gist.githubusercontent.com')) {
-      const raw = url.replace('gist.github.com/', 'gist.githubusercontent.com/');
-      if (!raw.includes('/raw')) {
-        return raw.endsWith('/') ? `${raw}raw` : `${raw}/raw`;
+    if (parsed.hostname === 'gist.github.com') {
+      parsed.hostname = 'gist.githubusercontent.com';
+      if (!parsed.pathname.endsWith('/raw') && !parsed.pathname.includes('/raw/')) {
+        parsed.pathname = parsed.pathname.endsWith('/')
+          ? `${parsed.pathname}raw`
+          : `${parsed.pathname}/raw`;
       }
-      return raw;
+      return parsed.toString();
     }
 
     // GitHub repo blob → raw
-    if (url.includes('github.com/') && url.includes('/blob/') && !url.includes('raw.githubusercontent.com')) {
-      return url
-        .replace('github.com/', 'raw.githubusercontent.com/')
-        .replace('/blob/', '/');
+    if (parsed.hostname === 'github.com' && parsed.pathname.includes('/blob/')) {
+      parsed.hostname = 'raw.githubusercontent.com';
+      parsed.pathname = parsed.pathname.replace('/blob/', '/');
+      return parsed.toString();
     }
 
-    return url;
+    return trimmed;
   }
 
   /**
@@ -403,8 +664,8 @@ class JsPluginManager {
    * Delete plugin
    */
   async deletePlugin(pluginId) {
-    const id = String(pluginId || '').trim();
-    if (!id) return;
+    if (typeof pluginId !== 'string' || !pluginId.trim()) return;
+    const id = this._assertSafePluginId(pluginId);
 
     this._pendingReplacements.delete(id);
     await this.disablePlugin(id);
@@ -417,13 +678,13 @@ class JsPluginManager {
 
     if (info) {
       try {
-        await fs.unlink(info.filePath);
+        await this._safeUnlinkRegularFile(info.filePath);
       } catch (e) {
         logger.warn(`[JsPluginManager] Failed to delete plugin file ${info.filePath}:`, e);
       }
 
       try {
-        await fs.unlink(this._pluginSidecarPath(pluginsDir, id));
+        await this._safeUnlinkRegularFile(this._pluginSidecarPath(pluginsDir, id));
       } catch (_) {
         /* sidecar may be missing */
       }
@@ -432,12 +693,12 @@ class JsPluginManager {
     } else {
       // Orphan on disk (e.g. partial delete) — remove by convention if present.
       try {
-        await fs.unlink(path.join(pluginsDir, `${id}.js`));
+        await this._safeUnlinkRegularFile(this._pluginFilePath(pluginsDir, id));
       } catch (_) {
         /* ignore */
       }
       try {
-        await fs.unlink(this._pluginSidecarPath(pluginsDir, id));
+        await this._safeUnlinkRegularFile(this._pluginSidecarPath(pluginsDir, id));
       } catch (_) {
         /* ignore */
       }
@@ -543,6 +804,10 @@ class JsPluginManager {
     if (!info || !info.filePath) {
       throw new Error(`Plugin not found: ${pluginId}`);
     }
+    const st = await fs.lstat(info.filePath);
+    if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_PLUGIN_BYTES) {
+      throw new Error('Refusing to read unsafe or oversized plugin file');
+    }
     return fs.readFile(info.filePath, 'utf8');
   }
 
@@ -551,10 +816,12 @@ class JsPluginManager {
    */
   async exportAllPlugins() {
     const zip = new AdmZip();
-    
+
     // Add each .js file
     for (const info of this._plugins.values()) {
       try {
+        const st = await fs.lstat(info.filePath);
+        if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_PLUGIN_BYTES) continue;
         const source = await fs.readFile(info.filePath, 'utf8');
         zip.addFile(path.basename(info.filePath), Buffer.from(source, 'utf8'));
       } catch (e) {
@@ -572,8 +839,11 @@ class JsPluginManager {
     // Save to temp directory
     const tempDir = app.getPath('temp');
     const zipPath = path.join(tempDir, 'js_plugins_backup.zip');
+    if (await isSymlinkOnDisk(zipPath) || await isSymlinkOnDisk(tempDir)) {
+      throw new Error('Không được phép xuất backup ra symlink.');
+    }
     zip.writeZip(zipPath);
-    
+
     return zipPath;
   }
 
@@ -581,21 +851,64 @@ class JsPluginManager {
    * Restore plugins from ZIP backup
    */
   async restoreFromBackup(zipPath) {
+    if (!isSafeAbsPath(zipPath) || path.extname(zipPath.trim()).toLowerCase() !== '.zip') {
+      throw new Error('Đường dẫn tệp sao lưu không hợp lệ.');
+    }
+    const cleanZipPath = zipPath.trim();
+    const st = await fs.lstat(cleanZipPath);
+    if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_BACKUP_ZIP_BYTES) {
+      throw new Error('Tệp sao lưu không hợp lệ hoặc vượt quá giới hạn.');
+    }
     const errors = [];
-    const zip = new AdmZip(zipPath);
+    const zip = new AdmZip(cleanZipPath);
     const entries = zip.getEntries();
+    if (entries.length > MAX_BACKUP_ENTRIES) {
+      throw new Error('Tệp sao lưu chứa quá nhiều thành phần.');
+    }
 
     for (const entry of entries) {
-      if (!entry.entryName.endsWith('.js')) continue;
-      
-      const source = entry.getData().toString('utf8');
-      const result = await this._importSource(source);
-      
-      if (!result.success && !result.requiresConfirmation) {
-        errors.push(`${entry.entryName}: ${result.errorMessage}`);
+      if (entry.isDirectory) continue;
+      const entryName = String(entry.entryName || '');
+      if (
+        CONTROL_CHAR_RE.test(entryName)
+        || entryName.startsWith('/')
+        || entryName.startsWith('\\')
+        || entryName.split(/[\\/]/).includes('..')
+      ) {
+        errors.push(`${entryName}: Đường dẫn entry không hợp lệ (path traversal).`);
+        continue;
+      }
+      if (
+        entryName.startsWith('__MACOSX/')
+        || entryName.includes('/__MACOSX/')
+        || path.basename(entryName).startsWith('._')
+      ) {
+        continue;
+      }
+      if (!entryName.endsWith('.js')) continue;
+
+      if (entry.header?.size > MAX_PLUGIN_BYTES) {
+        errors.push(`${entryName}: File plugin vượt quá giới hạn kích thước.`);
+        continue;
+      }
+
+      try {
+        const buf = entry.getData();
+        if (buf.length > MAX_PLUGIN_BYTES) {
+          errors.push(`${entryName}: File plugin vượt quá giới hạn kích thước.`);
+          continue;
+        }
+        const source = buf.toString('utf8');
+        const result = await this._importSource(source);
+
+        if (!result.success && !result.requiresConfirmation) {
+          errors.push(`${entryName}: ${result.errorMessage}`);
+        }
+      } catch (e) {
+        errors.push(`${entryName}: ${e.message}`);
       }
     }
-    
+
     return errors;
   }
 
@@ -625,6 +938,16 @@ class JsPluginManager {
    * Internal: load plugin from file
    */
   async _loadPluginFromFile(filePath) {
+    let st;
+    try {
+      st = await fs.lstat(filePath);
+    } catch {
+      return;
+    }
+    if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_PLUGIN_BYTES) {
+      logger.warn(`[JsPluginManager] Skipping unsafe or oversized plugin ${filePath}`);
+      return;
+    }
     const source = await fs.readFile(filePath, 'utf8');
 
     const validator = new PluginValidator();
@@ -639,12 +962,12 @@ class JsPluginManager {
     const pluginsDir = await this._getPluginsDirectory();
     if (this._isPluginDeleted(id)) {
       try {
-        await fs.unlink(filePath);
+        await this._safeUnlinkRegularFile(filePath);
       } catch (_) {
         /* ignore */
       }
       try {
-        await fs.unlink(this._pluginSidecarPath(pluginsDir, id));
+        await this._safeUnlinkRegularFile(this._pluginSidecarPath(pluginsDir, id));
       } catch (_) {
         /* ignore */
       }
@@ -656,8 +979,14 @@ class JsPluginManager {
 
     let persisted = null;
     try {
-      const rawMeta = await fs.readFile(sidecarPath, 'utf8');
-      persisted = JSON.parse(rawMeta);
+      const sidecarStat = await fs.lstat(sidecarPath);
+      if (!sidecarStat.isSymbolicLink() && sidecarStat.isFile() && sidecarStat.size <= MAX_PLUGIN_BYTES) {
+        const rawMeta = await fs.readFile(sidecarPath, 'utf8');
+        persisted = JSON.parse(rawMeta);
+        if (!persisted || typeof persisted !== 'object' || Array.isArray(persisted)) {
+          persisted = null;
+        }
+      }
     } catch (_) {
       /* no sidecar or invalid JSON */
     }
@@ -707,8 +1036,8 @@ class JsPluginManager {
    */
   async _storeAndRegister(source, metadata, sourceUrl, wasReplacement) {
     const pluginsDir = await this._getPluginsDirectory();
-    const filePath = path.join(pluginsDir, `${metadata.id}.js`);
-    await fs.writeFile(filePath, source, 'utf8');
+    const filePath = this._pluginFilePath(pluginsDir, metadata.id);
+    await this._writeFileAtomic(filePath, source);
 
     const previous = wasReplacement ? this._plugins.get(metadata.id) : null;
 
@@ -737,6 +1066,10 @@ class JsPluginManager {
     if (!this._registry) return;
 
     try {
+      const st = await fs.lstat(info.filePath);
+      if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_PLUGIN_BYTES) {
+        throw new Error('Refusing to read unsafe or oversized plugin file');
+      }
       const source = await fs.readFile(info.filePath, 'utf8');
       
       const connector = new JsPluginConnector({
@@ -762,7 +1095,6 @@ class JsPluginManager {
   async _persistInfo(info) {
     try {
       const pluginsDir = await this._getPluginsDirectory();
-      await fs.mkdir(pluginsDir, { recursive: true });
       const pluginId = info.metadata.id;
       const sidecarPath = this._pluginSidecarPath(pluginsDir, pluginId);
       const payload = {
@@ -776,7 +1108,7 @@ class JsPluginManager {
         stats: info.stats && typeof info.stats === 'object' ? info.stats : this._defaultStats(),
         ...(info.lastUsedAt ? { lastUsedAt: info.lastUsedAt } : {}),
       };
-      await fs.writeFile(sidecarPath, JSON.stringify(payload, null, 2), 'utf8');
+      await this._writeFileAtomic(sidecarPath, JSON.stringify(payload, null, 2));
     } catch (e) {
       logger.warn('[JsPluginManager] Failed to persist plugin meta:', e);
     }

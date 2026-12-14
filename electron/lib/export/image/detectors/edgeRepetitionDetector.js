@@ -6,10 +6,16 @@ const { isSimilar, areAspectRatiosCompatible } = require('./fuzzyHashMatcher');
  * @param {number} totalPages
  * @returns {boolean}
  */
+const MAX_EDGE_IMAGES = 10_000;
+
 function isEdgePage(index, totalPages) {
-  if (!totalPages || totalPages <= 0) return true;
-  if (totalPages <= 3) return true;
-  return index <= 1 || index >= totalPages - 2;
+  const idx = Number(index);
+  if (!Number.isInteger(idx) || idx < 0) return false;
+  const total = Number(totalPages);
+  if (!totalPages || !Number.isFinite(total) || total <= 0) return true;
+  if (idx >= total) return false;
+  if (total <= 3) return true;
+  return idx <= 1 || idx >= total - 2;
 }
 
 /**
@@ -24,12 +30,15 @@ function detectEdgeCreditPages(buckets) {
 
   const edgeImages = [];
   for (const bucket of buckets) {
-    for (const img of bucket.images || []) {
-      if (img.isBlank || !img.hash) continue;
+    if (!bucket || typeof bucket !== 'object' || !Array.isArray(bucket.images)) continue;
+    for (const img of bucket.images) {
+      if (!img || typeof img !== 'object' || img.isBlank || !img.hash) continue;
       if (isEdgePage(img.index, img.totalPages)) {
         edgeImages.push({ ...img, bucketId: bucket.id });
+        if (edgeImages.length >= MAX_EDGE_IMAGES) break;
       }
     }
+    if (edgeImages.length >= MAX_EDGE_IMAGES) break;
   }
 
   const clusters = [];
@@ -72,4 +81,5 @@ function detectEdgeCreditPages(buckets) {
 module.exports = {
   isEdgePage,
   detectEdgeCreditPages,
+  MAX_EDGE_IMAGES,
 };

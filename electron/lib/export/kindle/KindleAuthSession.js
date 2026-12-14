@@ -21,6 +21,35 @@ const DESKTOP_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
   '(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 
+function assertHttpsUrl(rawUrl) {
+  let parsed;
+  try {
+    parsed = new URL(String(rawUrl || ''));
+  } catch {
+    throw new Error(`KindleAuthSession invalid URL: ${rawUrl}`);
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new Error('KindleAuthSession only permits HTTPS URLs');
+  }
+  return parsed;
+}
+
+function isAllowedAmazonAuthUrl(rawUrl) {
+  if (rawUrl === 'about:blank') return true;
+  try {
+    const parsed = new URL(String(rawUrl || ''));
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return (
+      /(?:^|\.)amazon\.[a-z.]+$/.test(host) ||
+      /(?:^|\.)cloudfront\.net$/.test(host) ||
+      /(?:^|\.)aws\.amazon\.com$/.test(host)
+    );
+  } catch {
+    return false;
+  }
+}
+
 class SessionExpiredError extends Error {
   constructor(message = 'Amazon session expired') {
     super(message);
@@ -110,7 +139,9 @@ class KindleAuthSession {
    * @returns {Promise<Response>}
    */
   fetch(url, init = {}) {
-    return this.getSession().fetch(url, { credentials: 'include', ...init });
+    assertHttpsUrl(url);
+    const opts = init && typeof init === 'object' ? init : {};
+    return this.getSession().fetch(url, { credentials: 'include', ...opts });
   }
 
   /**
@@ -211,15 +242,23 @@ class KindleAuthSession {
           partition: SESSION_PARTITION,
           nodeIntegration: false,
           contextIsolation: true,
+          sandbox: true,
         },
       });
       this._loginWindow = win;
 
       try {
-        win.webContents.setUserAgent(DESKTOP_UA);
+        win.webContents?.setUserAgent?.(DESKTOP_UA);
       } catch {
         /* ignore */
       }
+
+      win.webContents?.setWindowOpenHandler?.(() => ({ action: 'deny' }));
+      win.webContents?.on?.('will-navigate', (event, targetUrl) => {
+        if (!isAllowedAmazonAuthUrl(targetUrl)) {
+          event?.preventDefault?.();
+        }
+      });
 
       // Do NOT auto-close: the user closes the window when done. On close, read
       // the deterministic auth cookie to decide the final login result. The

@@ -33,10 +33,17 @@ class PluginValidator {
       return this._fail('Plugin source must be a non-empty string.');
     }
 
+    if (Buffer.byteLength(source, 'utf8') > PluginValidator.MAX_PLUGIN_SOURCE_BYTES) {
+      return this._fail(
+        `Plugin source exceeds maximum allowed size (${PluginValidator.MAX_PLUGIN_SOURCE_BYTES} bytes).`,
+      );
+    }
+
     // Check for dangerous patterns & prototype sandbox escape vectors
     const dangerousPatterns = [
       /require\s*\(/,
       /process\./,
+      /\bprocess\s*\[/,
       /child_process/,
       /fs\./,
       /eval\s*\(/,
@@ -48,6 +55,9 @@ class PluginValidator {
       /__proto__/,
       /\bglobalThis\b/,
       /\bReflect\b/,
+      /\bProxy\b/,
+      /\bWebAssembly\b/,
+      /Object\s*\.\s*(?:getPrototypeOf|setPrototypeOf)\b/,
       /\bimport\s*\(/,
     ];
 
@@ -62,7 +72,7 @@ class PluginValidator {
       const metadata = this._extractMetadata(source);
       return this._ok(metadata);
     } catch (e) {
-      return this._fail(`Failed to extract metadata: ${e.message}`);
+      return this._fail(`Failed to extract metadata: ${e?.message || String(e)}`);
     }
   }
 
@@ -113,6 +123,9 @@ class PluginValidator {
     if (!normalizedId) {
       throw new Error('Plugin id cannot be empty.');
     }
+    if (normalizedId.length > PluginValidator.MAX_PLUGIN_ID_LENGTH) {
+      throw new Error(`Plugin id exceeds maximum length (${PluginValidator.MAX_PLUGIN_ID_LENGTH} chars).`);
+    }
     if (!/^[a-z0-9_-]+$/.test(normalizedId)) {
       throw new Error(
         'Plugin id must use only lowercase letters, digits, hyphen and underscore (e.g. my-site, site_v2).',
@@ -124,14 +137,35 @@ class PluginValidator {
       throw new Error('Plugin version must be in format major.minor.patch (e.g., 1.0.0)');
     }
 
-    // Validate baseUrl is HTTPS
-    if (!plugin.baseUrl.startsWith('https://')) {
+    // Validate baseUrl is a valid HTTPS URL with hostname
+    let parsedBaseUrl;
+    try {
+      parsedBaseUrl = new URL(plugin.baseUrl);
+    } catch {
+      parsedBaseUrl = null;
+    }
+    if (!parsedBaseUrl || parsedBaseUrl.protocol !== 'https:' || !parsedBaseUrl.hostname) {
       throw new Error('Plugin baseUrl must use HTTPS protocol.');
     }
 
     // Validate allowedDomains
     if (!Array.isArray(plugin.allowedDomains) || plugin.allowedDomains.length === 0) {
       throw new Error('Plugin must specify allowedDomains array with at least one domain.');
+    }
+    if (plugin.allowedDomains.length > PluginValidator.MAX_ALLOWED_DOMAINS) {
+      throw new Error(`Plugin allowedDomains exceeds maximum count (${PluginValidator.MAX_ALLOWED_DOMAINS}).`);
+    }
+    const domains = plugin.allowedDomains.map((d) => (typeof d === 'string' ? d.trim() : ''));
+    if (
+      domains.some(
+        (d) =>
+          !d ||
+          d.length > 253 ||
+          /[\s/\\:?#@\u0000-\u001f\u007f]/.test(d) ||
+          d.includes('..')
+      )
+    ) {
+      throw new Error('Plugin allowedDomains must contain only valid non-empty domain strings.');
     }
 
     // Validate required functions
@@ -142,6 +176,19 @@ class PluginValidator {
       }
     }
 
+    const rawRps = Number(plugin.requestsPerSecond);
+    const requestsPerSecond =
+      Number.isFinite(rawRps) && rawRps > 0 ? Math.min(50, Math.max(0.1, rawRps)) : 2.0;
+    const rawBurst = Number(plugin.burstSize);
+    const burstSize =
+      Number.isFinite(rawBurst) && rawBurst > 0 ? Math.min(100, Math.max(1, Math.round(rawBurst))) : 5;
+    const tags = Array.isArray(plugin.tags)
+      ? plugin.tags
+          .filter((t) => typeof t === 'string' && t.trim())
+          .map((t) => t.trim().slice(0, 40))
+          .slice(0, 20)
+      : [];
+
     // Extract metadata
     return {
       id: normalizedId,
@@ -150,16 +197,31 @@ class PluginValidator {
       author: plugin.author,
       description: plugin.description,
       baseUrl: plugin.baseUrl,
-      allowedDomains: plugin.allowedDomains,
-      icon: plugin.icon || null,
-      requestsPerSecond: plugin.requestsPerSecond || 2.0,
-      burstSize: plugin.burstSize || 5,
-      homepage: plugin.homepage || null,
-      supportUrl: plugin.supportUrl || null,
-      changelog: plugin.changelog || null,
-      tags: plugin.tags || [],
-      disabled: plugin.disabled || false
+      allowedDomains: domains,
+      icon: this._sanitizeOptionalUrl(plugin.icon),
+      requestsPerSecond,
+      burstSize,
+      homepage: this._sanitizeOptionalUrl(plugin.homepage),
+      supportUrl: this._sanitizeOptionalUrl(plugin.supportUrl),
+      changelog: typeof plugin.changelog === 'string' ? plugin.changelog : null,
+      tags,
+      disabled: Boolean(plugin.disabled),
     };
+  }
+
+  _sanitizeOptionalUrl(val) {
+    if (typeof val !== 'string') return null;
+    const trimmed = val.trim();
+    if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return null;
+    try {
+      const parsed = new URL(trimmed);
+      if ((parsed.protocol === 'https:' || parsed.protocol === 'http:') && parsed.hostname) {
+        return trimmed;
+      }
+    } catch {
+      return null;
+    }
+    return null;
   }
 
   _ok(metadata) {
@@ -177,5 +239,9 @@ class PluginValidator {
     };
   }
 }
+
+PluginValidator.MAX_PLUGIN_SOURCE_BYTES = 2 * 1024 * 1024;
+PluginValidator.MAX_PLUGIN_ID_LENGTH = 64;
+PluginValidator.MAX_ALLOWED_DOMAINS = 50;
 
 module.exports = PluginValidator;

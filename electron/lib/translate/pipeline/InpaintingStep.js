@@ -12,6 +12,9 @@ const logger = require('../../shared/logger');
 
 /** LaMa model input size. */
 const INPAINT_SIZE = 512;
+const MAX_INPAINT_PIXELS = 67_108_864;
+const MAX_INPAINT_DETECTIONS = 500;
+const MAX_INPAINT_CLUSTERS = 100;
 
 class InpaintingStep {
   /**
@@ -25,6 +28,12 @@ class InpaintingStep {
   }
 
   async _ensureSession() {
+    if (!this._ort || !this._ort.InferenceSession) {
+      throw new Error('ONNX Runtime unavailable');
+    }
+    if (typeof this._modelPath !== 'string' || !this._modelPath.trim() || this._modelPath.includes('\0')) {
+      throw new Error('Invalid inpainting model path');
+    }
     if (!this._session) {
       logger.info('[InpaintingStep] Loading LaMa inpainting model...');
       this._session = await this._ort.InferenceSession.create(this._modelPath, {
@@ -42,15 +51,26 @@ class InpaintingStep {
    * @returns {Promise<Buffer>} — ảnh đã clean (PNG buffer)
    */
   async inpaint(imageBuffer, detections) {
-    if (!detections || detections.length === 0) return imageBuffer;
+    if (!Buffer.isBuffer(imageBuffer) && !(imageBuffer instanceof Uint8Array)) {
+      throw new Error('Invalid image buffer');
+    }
+    if (!Array.isArray(detections) || detections.length === 0) return imageBuffer;
+
+    const safeDetections = detections
+      .filter((d) => d && typeof d === 'object')
+      .slice(0, MAX_INPAINT_DETECTIONS);
+    if (safeDetections.length === 0) return imageBuffer;
 
     const session = await this._ensureSession();
     const metadata = await sharp(imageBuffer).metadata();
     const origW = metadata.width;
     const origH = metadata.height;
+    if (!origW || !origH || origW * origH > MAX_INPAINT_PIXELS) {
+      throw new Error('Invalid or oversized image dimensions');
+    }
 
     // 1. Tạo Text-Stroke mask chuẩn pixel (chỉ bao phủ nét chữ, giữ nguyên viền bóng thoại & tranh nền)
-    const maskBuffer = await this._createSmartMask(imageBuffer, origW, origH, detections);
+    const maskBuffer = await this._createSmartMask(imageBuffer, origW, origH, safeDetections);
 
     // Kiểm tra mask có bất kỳ pixel nào cần inpaint không
     let hasWhite = false;
@@ -67,11 +87,11 @@ class InpaintingStep {
 
     // 2. Process bằng Local Patch Inpainting (Tiling cục bộ chuẩn Koharu)
     try {
-      const result = await this._processLocalPatches(imageBuffer, maskBuffer, origW, origH, detections, session);
-      logger.info(`[InpaintingStep] Đã tẩy sạch ${detections.length} vùng text với Text-Stroke Mask chuẩn Koharu.`);
+      const result = await this._processLocalPatches(imageBuffer, maskBuffer, origW, origH, safeDetections, session);
+      logger.info(`[InpaintingStep] Đã tẩy sạch ${safeDetections.length} vùng text với Text-Stroke Mask chuẩn Koharu.`);
       return result;
     } catch (err) {
-      logger.warn('[InpaintingStep] Inpainting gặp lỗi, fallback an toàn:', err.message);
+      logger.warn('[InpaintingStep] Inpainting gặp lỗi, fallback an toàn:', err?.message || err);
       return imageBuffer;
     }
   }
@@ -89,19 +109,28 @@ class InpaintingStep {
     const channels = info.channels;
 
     const mask = Buffer.alloc(origW * origH, 0);
+    if (!Array.isArray(detections)) return mask;
 
     for (const d of detections) {
+      if (!d || typeof d !== 'object') continue;
       const hasExplicitTextBbox = Array.isArray(d.textBbox) && d.textBbox.length === 4;
       const box = hasExplicitTextBbox ? d.textBbox : d.bbox;
-      if (!box || box.length !== 4) continue;
+      if (!Array.isArray(box) || box.length !== 4) continue;
 
-      const [bx, by, bw, bh] = box;
+      const bx = Number(box[0]);
+      const by = Number(box[1]);
+      const bw = Number(box[2]);
+      const bh = Number(box[3]);
+      if (!Number.isFinite(bx) || !Number.isFinite(by) || !Number.isFinite(bw) || !Number.isFinite(bh)) {
+        continue;
+      }
       if (bw <= 2 || bh <= 2) continue;
 
-      const minX = Math.max(0, Math.min(origW - 1, bx));
-      const minY = Math.max(0, Math.min(origH - 1, by));
-      const maxX = Math.max(minX, Math.min(origW, bx + bw));
-      const maxY = Math.max(minY, Math.min(origH, by + bh));
+      const minX = Math.max(0, Math.min(origW - 1, Math.floor(bx)));
+      const minY = Math.max(0, Math.min(origH - 1, Math.floor(by)));
+      const maxX = Math.max(minX, Math.min(origW, Math.ceil(bx + bw)));
+      const maxY = Math.max(minY, Math.min(origH, Math.ceil(by + bh)));
+      if (maxX <= minX || maxY <= minY) continue;
 
       // Phân tích độ sáng nền cục bộ quanh viền của box
       let borderLumaSum = 0;
@@ -187,10 +216,22 @@ class InpaintingStep {
    * Gom cụm các bounding box gần nhau để xử lý cục bộ (Local Patch Tiling).
    */
   _buildClusters(detections, origW, origH) {
-    const boxes = detections.map((d) => {
-      const b = (Array.isArray(d.textBbox) && d.textBbox.length === 4) ? d.textBbox : d.bbox;
-      return [b[0], b[1], b[2], b[3]];
-    }).filter((b) => b && b[2] > 0 && b[3] > 0);
+    if (!Array.isArray(detections) || detections.length === 0) return [];
+    const boxes = detections
+      .map((d) => {
+        if (!d || typeof d !== 'object') return null;
+        const b = Array.isArray(d.textBbox) && d.textBbox.length === 4 ? d.textBbox : d.bbox;
+        if (!Array.isArray(b) || b.length !== 4) return null;
+        const x = Number(b[0]);
+        const y = Number(b[1]);
+        const w = Number(b[2]);
+        const h = Number(b[3]);
+        if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(w) || !Number.isFinite(h)) {
+          return null;
+        }
+        return [Math.floor(x), Math.floor(y), Math.ceil(w), Math.ceil(h)];
+      })
+      .filter((b) => b && b[2] > 0 && b[3] > 0);
 
     if (boxes.length === 0) return [];
 
@@ -198,6 +239,7 @@ class InpaintingStep {
     const used = new Set();
 
     for (let i = 0; i < boxes.length; i++) {
+      if (clusters.length >= MAX_INPAINT_CLUSTERS) break;
       if (used.has(i)) continue;
       let [minX, minY, w, h] = boxes[i];
       let maxX = minX + w;
@@ -235,12 +277,14 @@ class InpaintingStep {
 
       // Context padding 32-48px để LaMa nhận diện được nền xung quanh
       const pad = Math.max(32, Math.round(Math.max(maxX - minX, maxY - minY) * 0.15));
-      const cropX = Math.max(0, minX - pad);
-      const cropY = Math.max(0, minY - pad);
-      const cropW = Math.min(origW - cropX, (maxX - minX) + 2 * pad);
-      const cropH = Math.min(origH - cropY, (maxY - minY) + 2 * pad);
+      const cropX = Math.max(0, Math.floor(minX - pad));
+      const cropY = Math.max(0, Math.floor(minY - pad));
+      const cropW = Math.min(origW - cropX, Math.ceil((maxX - minX) + 2 * pad));
+      const cropH = Math.min(origH - cropY, Math.ceil((maxY - minY) + 2 * pad));
 
-      clusters.push({ cropX, cropY, cropW, cropH });
+      if (cropW >= 1 && cropH >= 1) {
+        clusters.push({ cropX, cropY, cropW, cropH });
+      }
     }
 
     return clusters;
@@ -314,7 +358,8 @@ class InpaintingStep {
         mask: new this._ort.Tensor('float32', mskData, [1, 1, INPAINT_SIZE, INPAINT_SIZE]),
       });
 
-      const outData = results.output.data;
+      const outData = results?.output?.data;
+      if (!outData) continue;
 
       // Auto-detect multiplier (0..255 hay 0..1)
       let isScale255 = false;
@@ -364,10 +409,15 @@ class InpaintingStep {
 
   async dispose() {
     if (this._session) {
-      await this._session.release();
+      const sess = this._session;
       this._session = null;
+      await sess.release();
     }
   }
 }
+
+InpaintingStep.MAX_INPAINT_PIXELS = MAX_INPAINT_PIXELS;
+InpaintingStep.MAX_INPAINT_DETECTIONS = MAX_INPAINT_DETECTIONS;
+InpaintingStep.MAX_INPAINT_CLUSTERS = MAX_INPAINT_CLUSTERS;
 
 module.exports = InpaintingStep;

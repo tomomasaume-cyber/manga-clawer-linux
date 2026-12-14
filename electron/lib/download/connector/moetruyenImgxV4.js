@@ -1,3 +1,5 @@
+'use strict';
+
 /**
  * MoeTruyen IMGX v4 content codec (pure Node.js port of the site's imgx-worker.js).
  *
@@ -38,6 +40,7 @@ const V4_STREAM_OVERHEAD = 17; // 1 tag byte + 16-byte MAC per secretstream chun
 const V4_MAX_PLAIN_BYTES = 67108864;
 const V4_MAX_FILE_BYTES = 67117056;
 const ZERO_SALT_32 = Buffer.alloc(32);
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 
 let sodiumPromise = null;
 let nobleAesPromise = null;
@@ -73,7 +76,12 @@ function getNobleAes() {
 }
 
 const toU8 = (buf) => new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
-const toBuffer = (input) => (Buffer.isBuffer(input) ? input : Buffer.from(input.buffer, input.byteOffset, input.byteLength));
+const toBuffer = (input) => {
+  if (Buffer.isBuffer(input)) return input;
+  if (ArrayBuffer.isView(input)) return Buffer.from(input.buffer, input.byteOffset, input.byteLength);
+  if (input instanceof ArrayBuffer) return Buffer.from(input);
+  throw new Error('IMGX v4 binary input invalid');
+};
 
 function hkdf64(ikm, salt, info) {
   return Buffer.from(crypto.hkdfSync('sha256', ikm, salt, Buffer.from(info, 'utf-8'), 64));
@@ -114,8 +122,11 @@ function parseV4Header(bytes) {
  * @returns {Buffer}
  */
 function buildV4Context(imageId, storageKey) {
-  const key = String(storageKey || '').trim().replace(/^\/+/, '');
-  if (!/^[a-f0-9]{32}$/.test(String(imageId || '')) || !key || key.length > 2048) {
+  if (typeof imageId !== 'string' || typeof storageKey !== 'string' || CONTROL_CHAR_RE.test(storageKey)) {
+    throw new Error('IMGX v4 context invalid');
+  }
+  const key = storageKey.trim().replace(/^\/+/, '');
+  if (!/^[a-f0-9]{32}$/.test(imageId) || !key || key.length > 2048) {
     throw new Error('IMGX v4 context invalid');
   }
   return Buffer.from(JSON.stringify(['IMGX-v4', imageId, key]), 'utf-8');
@@ -158,15 +169,20 @@ function openV4Envelope(bytes, v4Key, context) {
 
   const okm = hkdf64(key, header.subarray(V4_SALT_OFFSET, V4_IV_OFFSET), 'IMGX-v4.envelope');
   const envelopeKey = okm.subarray(0, 32);
-  const contentKey = okm.subarray(32);
+  const contentKey = Buffer.from(okm.subarray(32));
 
-  const decipher = crypto.createDecipheriv('aes-256-gcm', envelopeKey, header.subarray(V4_IV_OFFSET, V4_META_OFFSET));
-  decipher.setAAD(Buffer.concat([header.subarray(0, V4_META_OFFSET), ctx]));
-  decipher.setAuthTag(header.subarray(V4_META_OFFSET + V4_META_LENGTH, V4_HEADER_LENGTH));
-  const meta = Buffer.concat([
-    decipher.update(header.subarray(V4_META_OFFSET, V4_META_OFFSET + V4_META_LENGTH)),
-    decipher.final(),
-  ]);
+  let meta;
+  try {
+    const decipher = crypto.createDecipheriv('aes-256-gcm', envelopeKey, header.subarray(V4_IV_OFFSET, V4_META_OFFSET));
+    decipher.setAAD(Buffer.concat([header.subarray(0, V4_META_OFFSET), ctx]));
+    decipher.setAuthTag(header.subarray(V4_META_OFFSET + V4_META_LENGTH, V4_HEADER_LENGTH));
+    meta = Buffer.concat([
+      decipher.update(header.subarray(V4_META_OFFSET, V4_META_OFFSET + V4_META_LENGTH)),
+      decipher.final(),
+    ]);
+  } finally {
+    envelopeKey.fill(0);
+  }
   if (meta.length !== V4_META_LENGTH) throw new Error('IMGX v4 metadata invalid');
 
   const profile = V4_PROFILES[meta[0] - 1];
@@ -212,9 +228,16 @@ async function decodeSecretStream(sodium, body, contentKey, aad, plainBytes) {
  */
 async function decodeV4Body(profile, bodyInput, contentKeyInput, aadInput, plainBytes) {
   if (!V4_PROFILES.includes(profile)) throw new Error('IMGX v4 profile unsupported');
+  if (!Number.isInteger(plainBytes) || plainBytes < 1 || plainBytes > V4_MAX_PLAIN_BYTES) {
+    throw new Error('IMGX v4 size invalid');
+  }
   const body = toBuffer(bodyInput);
   const contentKey = toBuffer(contentKeyInput);
+  if (contentKey.length !== 32) throw new Error('IMGX v4 key invalid');
   const aad = toBuffer(aadInput);
+  if (body.length !== expectedBodyLength(profile, plainBytes)) {
+    throw new Error('IMGX v4 payload length invalid');
+  }
   let out;
 
   switch (profile) {
@@ -297,11 +320,23 @@ async function decodeV4Body(profile, bodyInput, contentKeyInput, aadInput, plain
  * @returns {Promise<Buffer>} Original image bytes (WebP).
  */
 async function decodeImgxV4(input, grant, storageKey) {
-  const bytes = input instanceof Uint8Array ? toBuffer(input) : Buffer.from(input);
+  const bytes = toBuffer(input);
   if (!grant || !grant.wrappedV4Key) throw new Error('IMGX v4 grant missing');
   const v4Key = unwrapGrantKey(grant, storageKey, 'wrappedV4Key', 'IMGX v4 grant');
-  const envelope = openV4Envelope(bytes, v4Key, { imageId: grant.imageId, storageKey });
-  return decodeV4Body(envelope.profile, bytes.subarray(V4_HEADER_LENGTH), envelope.contentKey, envelope.aad, envelope.plainBytes);
+  let envelope = null;
+  try {
+    envelope = openV4Envelope(bytes, v4Key, { imageId: grant.imageId, storageKey });
+    return await decodeV4Body(
+      envelope.profile,
+      bytes.subarray(V4_HEADER_LENGTH),
+      envelope.contentKey,
+      envelope.aad,
+      envelope.plainBytes
+    );
+  } finally {
+    if (Buffer.isBuffer(v4Key)) v4Key.fill(0);
+    if (envelope && Buffer.isBuffer(envelope.contentKey)) envelope.contentKey.fill(0);
+  }
 }
 
 module.exports = {

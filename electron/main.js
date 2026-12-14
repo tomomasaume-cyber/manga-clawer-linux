@@ -1,17 +1,68 @@
+'use strict';
+
 const fs = require('fs');
-const { app, BrowserWindow, session, shell, screen } = require('electron');
+const { app, BrowserWindow, protocol, session, shell, screen, Tray, Menu, nativeImage } = require('electron');
 const path = require('path');
 const { createSettingsStore } = require('./lib/shared/atomicSettings');
+const { createDiagnosticLogger } = require('./lib/shared/diagnosticLogger');
+const { createTrayManager } = require('./lib/shared/trayManager');
+const { stopWorkflowScheduler } = require('./ipc/workflow');
+const { globalBandwidthLimiter } = require('./lib/download/bandwidthLimiter');
+const logger = require('./lib/shared/logger');
 const {
   DEFAULT_WINDOW_BOUNDS,
   clampWindowBounds,
   sanitizeWindowBoundsForSave,
 } = require('./lib/shared/windowState');
+const { sendToWindowSafe } = require('./ipc/ipcGuards');
+const {
+  resolveSafeMaterializeDir,
+  isAllowedAppNavigation,
+  shouldOpenExternalPopupUrl,
+} = require('./lib/shared/mainWindowSecurity');
 
-function loadProjectEnvFile() {
+const diagnosticLogger = createDiagnosticLogger(() => path.join(app.getPath('userData'), 'logs'));
+logger.attachLogSink((level, message, data) => {
+  diagnosticLogger.write(level, message, data);
+});
+
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const SAFE_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+const MAX_ENV_FILE_BYTES = 64 * 1024;
+const MAX_ENV_VAL_LEN = 4096;
+const DISALLOWED_ENV_KEYS = new Set([
+  'NODE_OPTIONS',
+  'NODE_EXTRA_CA_CERTS',
+  'NODE_TLS_REJECT_UNAUTHORIZED',
+  'ELECTRON_RUN_AS_NODE',
+  'LD_PRELOAD',
+  'LD_LIBRARY_PATH',
+  'DYLD_INSERT_LIBRARIES',
+  'DYLD_LIBRARY_PATH',
+  'SSL_CERT_FILE',
+  'SSL_CERT_DIR',
+  'PATH',
+  'HOME',
+  'USERPROFILE',
+  'SHELL',
+  'COMSPEC',
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'ALL_PROXY',
+]);
+const ALLOWED_WEB_PERMISSIONS = new Set(['clipboard-read', 'clipboard-sanitized-write']);
+
+function loadProjectEnvFile(customEnvPath = null) {
   try {
-    const envPath = path.join(__dirname, '..', '.env');
-    if (!fs.existsSync(envPath)) return;
+    const envPath = customEnvPath ? String(customEnvPath) : path.join(__dirname, '..', '.env');
+    if (!envPath || CONTROL_CHAR_RE.test(envPath)) return;
+    let st;
+    try {
+      st = fs.lstatSync(envPath);
+    } catch {
+      return;
+    }
+    if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_ENV_FILE_BYTES) return;
     const raw = fs.readFileSync(envPath, 'utf8');
     for (const line of raw.split(/\r?\n/)) {
       const trimmed = String(line || '').trim();
@@ -20,7 +71,9 @@ function loadProjectEnvFile() {
       if (eqIdx <= 0) continue;
       const key = trimmed.slice(0, eqIdx).trim();
       const value = trimmed.slice(eqIdx + 1).trim().replace(/^['"]|['"]$/g, '');
-      if (!key) continue;
+      if (!key || CONTROL_CHAR_RE.test(key) || !SAFE_ENV_KEY_RE.test(key)) continue;
+      if (DISALLOWED_ENV_KEYS.has(key.toUpperCase())) continue;
+      if (CONTROL_CHAR_RE.test(value) || value.length > MAX_ENV_VAL_LEN) continue;
       if (typeof process.env[key] === 'undefined' || process.env[key] === '') {
         process.env[key] = value;
       }
@@ -34,10 +87,12 @@ loadProjectEnvFile();
 
 process.on('uncaughtException', (err) => {
   console.error('[main] Uncaught exception:', err);
+  diagnosticLogger.write('error', '[main] Uncaught exception', err);
 });
 
 process.on('unhandledRejection', (reason) => {
   console.error('[main] Unhandled rejection:', reason);
+  diagnosticLogger.write('error', '[main] Unhandled rejection', reason);
 });
 
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
@@ -59,21 +114,36 @@ const {
 const { resolveMangaDir } = require('./lib/download/connector/connectorPathUtils');
 const { clampZoomFactor, stepZoomFactor } = require('./lib/windowZoomUtils');
 const { registerAllIpc } = require('./ipc');
+const { GDRIVE_COVER_SCHEME, registerGDriveCoverProtocol } = require('./lib/gdrive/gdriveCoverProtocol');
+
+if (protocol && typeof protocol.registerSchemesAsPrivileged === 'function') {
+  protocol.registerSchemesAsPrivileged([
+    {
+      scheme: GDRIVE_COVER_SCHEME,
+      privileges: { standard: true, secure: true, supportFetchAPI: true, bypassCSP: true },
+    },
+  ]);
+}
 
 /**
  * Gốc thư mục truyện: ưu tiên đường dẫn tuyệt đối (offline) nếu hợp lệ, không thì Save To + tên.
  */
 function resolveMangaRootForRead(baseSaveDir, mangaTitle, offlineMangaDirAbsolute) {
+  for (const candidate of [baseSaveDir, mangaTitle, offlineMangaDirAbsolute]) {
+    if (typeof candidate === 'string' && CONTROL_CHAR_RE.test(candidate)) {
+      return null;
+    }
+  }
   const absRaw = String(offlineMangaDirAbsolute || '').trim();
   if (absRaw) {
+    if (!path.isAbsolute(absRaw)) return null;
     try {
       const r = path.resolve(absRaw);
-      if (fs.existsSync(r)) {
-        const st = fs.statSync(r);
-        if (st.isDirectory()) return r;
-      }
+      const st = fs.lstatSync(r);
+      if (!st.isSymbolicLink() && st.isDirectory()) return r;
+      return null;
     } catch {
-      /* fall through */
+      return null;
     }
   }
   const base = String(baseSaveDir || '').trim();
@@ -169,10 +239,18 @@ function getCbzTempRoot() {
 }
 
 function isAllowedCbzTempPath(dir) {
+  if (typeof dir !== 'string' || !dir || CONTROL_CHAR_RE.test(dir)) return false;
   const root = path.resolve(getCbzTempRoot());
-  const child = path.resolve(String(dir || '').trim());
+  const child = path.resolve(dir.trim());
   const rel = path.relative(root, child);
-  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+  if (rel === '' || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return false;
+  try {
+    const st = fs.lstatSync(child);
+    if (st.isSymbolicLink()) return false;
+  } catch (err) {
+    if (err && err.code !== 'ENOENT') return false;
+  }
+  return true;
 }
 
 /**
@@ -212,11 +290,26 @@ async function materializeIfSession(absoluteMangaDir, chapters, onProgress) {
     return { ok: false, error: 'Phiên đã đóng. Hãy mở lại file.' };
   }
 
+  const cbzTempRoot = getCbzTempRoot();
+  try {
+    if (fs.lstatSync(cbzTempRoot).isSymbolicLink()) {
+      return { ok: false, error: 'Thư mục tạm không hợp lệ.' };
+    }
+  } catch (err) {
+    if (err && err.code !== 'ENOENT') return { ok: false, error: 'Thư mục tạm không hợp lệ.' };
+  }
   const tempRoot = path.join(
-    getCbzTempRoot(),
+    cbzTempRoot,
     `export-${Date.now()}-${require('crypto').randomBytes(4).toString('hex')}`,
   );
   await fs.promises.mkdir(tempRoot, { recursive: true });
+  try {
+    if (fs.lstatSync(cbzTempRoot).isSymbolicLink() || fs.lstatSync(tempRoot).isSymbolicLink()) {
+      return { ok: false, error: 'Thư mục tạm không hợp lệ.' };
+    }
+  } catch {
+    return { ok: false, error: 'Thư mục tạm không hợp lệ.' };
+  }
 
   // Danh sách chương cần materialize:
   //   - CBZ session: từ `chapters` truyền vào, hoặc toàn bộ session khi rỗng.
@@ -241,7 +334,11 @@ async function materializeIfSession(absoluteMangaDir, chapters, onProgress) {
     ) {
       continue;
     }
-    const destDir = path.join(tempRoot, fb);
+    const destDir = resolveSafeMaterializeDir(tempRoot, fb);
+    if (!destDir) {
+      try { await fs.promises.rm(tempRoot, { recursive: true, force: true }); } catch { /* */ }
+      return { ok: false, error: 'Đường dẫn chương không hợp lệ.' };
+    }
     const res = await sessionMod.materializeChapter(sid, fb, destDir);
     if (!res.ok) {
       try { await fs.promises.rm(tempRoot, { recursive: true, force: true }); } catch { /* */ }
@@ -274,6 +371,19 @@ function readSettings() {
 function writeSettings(partial) {
   return settingsStore.writeSettings(partial);
 }
+
+const trayManager = createTrayManager({
+  Tray,
+  Menu,
+  nativeImage,
+  getMainWindow: () => mainWindow,
+  getBrandingConfig: () => brandingStorage.getBrandingConfig(),
+  resolveNativeIcon: (cfg) => brandingStorage.resolveNativeIcon(cfg),
+  onQuit: () => {
+    trayManager.markQuitting();
+    app.quit();
+  },
+});
 
 function getChapterFolderSettings() {
   const s = readSettings();
@@ -319,6 +429,9 @@ function createWindow() {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
+      sandbox: true,
+      webSecurity: true,
+      allowRunningInsecureContent: false,
     },
   });
 
@@ -372,7 +485,7 @@ function createWindow() {
   mainWindow.on('move', scheduleBoundsSave);
   mainWindow.on('maximize', scheduleBoundsSave);
   mainWindow.on('unmaximize', scheduleBoundsSave);
-  mainWindow.on('close', () => {
+  mainWindow.on('close', (event) => {
     if (boundsSaveTimer) {
       clearTimeout(boundsSaveTimer);
       boundsSaveTimer = null;
@@ -383,6 +496,9 @@ function createWindow() {
     }
     flushZoomSave();
     persistWindowBounds();
+    if (trayManager.handleWindowClose(event)) {
+      return;
+    }
   });
   mainWindow.on('closed', () => {
     if (boundsSaveTimer) {
@@ -412,7 +528,7 @@ function createWindow() {
   mainWindow.webContents.once('did-finish-load', () => {
     if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents && !mainWindow.webContents.isDestroyed()) {
       mainWindow.webContents.setZoomFactor(savedZoom);
-      mainWindow.webContents.send('window:zoomChanged', { zoomFactor: savedZoom, source: 'init' });
+      sendToWindowSafe(() => mainWindow, 'window:zoomChanged', { zoomFactor: savedZoom, source: 'init' });
     }
   });
 
@@ -426,39 +542,53 @@ function createWindow() {
     );
     mainWindow.webContents.setZoomFactor(next);
     scheduleZoomSave(next);
-    mainWindow.webContents.send('window:zoomChanged', { zoomFactor: next, source: 'wheel' });
+    sendToWindowSafe(() => mainWindow, 'window:zoomChanged', { zoomFactor: next, source: 'wheel' });
+  });
+
+  const distIndexPath = path.join(__dirname, '..', 'dist', 'index.html');
+  mainWindow.webContents.on('will-attach-webview', (event) => {
+    event.preventDefault();
+  });
+
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (shouldOpenExternalPopupUrl(url)) {
+      Promise.resolve(shell.openExternal(url)).catch(() => {});
+    }
+    return { action: 'deny' };
+  });
+
+  mainWindow.webContents.on('will-navigate', (event, navigationUrl) => {
+    if (!isAllowedAppNavigation(navigationUrl, { isDev, distIndexPath })) {
+      event.preventDefault();
+      if (shouldOpenExternalPopupUrl(navigationUrl)) {
+        Promise.resolve(shell.openExternal(navigationUrl)).catch(() => {});
+      }
+    }
   });
 
   if (isDev) {
     mainWindow.loadURL('http://localhost:5173');
   } else {
-    mainWindow.loadFile(path.join(__dirname, '..', 'dist', 'index.html'));
+    mainWindow.loadFile(distIndexPath);
   }
 }
 
 function sendLog(msg, level = 'info') {
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('manga:log', { msg, level, t: Date.now() });
-  }
+  diagnosticLogger.write(level, String(msg || ''));
+  sendToWindowSafe(() => mainWindow, 'manga:log', { msg, level, t: Date.now() });
 }
 
 const { setPluginConsoleSender } = require('./lib/plugins/pluginConsoleBridge');
 setPluginConsoleSender((payload) => {
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('manga:pluginConsole', payload);
-  }
+  sendToWindowSafe(() => mainWindow, 'manga:pluginConsole', payload);
 });
 
 function sendDownloadProgress(payload) {
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('manga:downloadProgress', payload);
-  }
+  sendToWindowSafe(() => mainWindow, 'manga:downloadProgress', payload);
 }
 
 function sendCbzLoadProgress(payload) {
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('manga:cbzLoadProgress', payload);
-  }
+  sendToWindowSafe(() => mainWindow, 'manga:cbzLoadProgress', payload);
 }
 
 function createIpcContext() {
@@ -494,13 +624,17 @@ function createIpcContext() {
     materializeIfSession,
     shell,
     trashItem: async (filePath) => shell.trashItem(filePath),
+    diagnosticLogger,
+    syncTray: (enabled) => trayManager.syncTray(enabled),
+    refreshTrayBranding: () => trayManager.refreshBranding(),
   };
 }
 
 function purgeCbzTempRootSync() {
   try {
     const root = getCbzTempRoot();
-    if (fs.existsSync(root)) {
+    const st = fs.lstatSync(root);
+    if (!st.isSymbolicLink() && st.isDirectory()) {
       fs.rmSync(root, { recursive: true, force: true });
     }
   } catch {
@@ -511,6 +645,7 @@ function purgeCbzTempRootSync() {
 if (gotSingleInstanceLock) {
   app.on('second-instance', () => {
     if (mainWindow && !mainWindow.isDestroyed()) {
+      if (!mainWindow.isVisible()) mainWindow.show();
       if (mainWindow.isMinimized()) mainWindow.restore();
       mainWindow.focus();
     } else if (app.isReady()) {
@@ -519,6 +654,10 @@ if (gotSingleInstanceLock) {
   });
 
   app.whenReady().then(() => {
+    session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback) => {
+      callback(ALLOWED_WEB_PERMISSIONS.has(permission));
+    });
+
     // Bỏ Electron/xxx và manga-crawler/xxx khỏi User-Agent mặc định để tránh bị chặn bởi Cloudflare
     app.userAgentFallback = session.defaultSession.getUserAgent()
       .replace(/Electron\/\S+\s?/, '')
@@ -528,18 +667,28 @@ if (gotSingleInstanceLock) {
       tryInstallSharpForWindows().catch(() => {});
     }
 
+    diagnosticLogger.pruneOldLogs();
     purgeCbzTempRootSync();
     cookieManager.init(app.getPath('userData'));
     registerConnectorImageRefererHeaders();
+    registerGDriveCoverProtocol({
+      protocol,
+      coversDir: path.join(app.getPath('userData'), 'gdrive', 'covers'),
+    });
     registerAllIpc(createIpcContext());
     try {
       createWindow();
     } catch (e) {
       console.error('createWindow failed:', e);
     }
+    trayManager.syncTray(Boolean(readSettings()?.minimizeToTray));
+    globalBandwidthLimiter.setLimitKBps(readSettings()?.downloadSpeedLimitKBps || 0);
   });
 
   app.on('before-quit', () => {
+    stopWorkflowScheduler();
+    trayManager.markQuitting();
+    trayManager.destroyTray();
     closeActiveReaderSessions();
     purgeCbzTempRootSync();
   });
@@ -549,6 +698,20 @@ if (gotSingleInstanceLock) {
   });
 
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (!mainWindow.isVisible()) mainWindow.show();
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
+    } else if (BrowserWindow.getAllWindows().length === 0) {
+      createWindow();
+    }
   });
 }
+
+module.exports = {
+  loadProjectEnvFile,
+  resolveMangaRootForRead,
+  isAllowedCbzTempPath,
+  DISALLOWED_ENV_KEYS,
+  ALLOWED_WEB_PERMISSIONS,
+};

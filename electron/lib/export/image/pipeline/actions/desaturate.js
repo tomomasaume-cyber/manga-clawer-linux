@@ -12,14 +12,15 @@ function num(value, min, max, fallback) {
 }
 
 function validate(params = {}) {
-  const method = METHODS.includes(params.method) ? params.method : DEFAULTS.method;
-  const intensity = num(params.intensity, 0, 100, DEFAULTS.intensity);
+  const safeParams = params && typeof params === 'object' ? params : {};
+  const method = METHODS.includes(safeParams.method) ? safeParams.method : DEFAULTS.method;
+  const intensity = num(safeParams.intensity, 0, 100, DEFAULTS.intensity);
   return { method, intensity };
 }
 
 async function desaturateFrame(frame, params) {
-  const { method, intensity } = params;
-  if (intensity <= 0) {
+  const { method, intensity } = validate(params);
+  if (intensity <= 0 || !frame || !frame.info || !frame.data) {
     return { frame, info: { method, intensity, applied: false } };
   }
 
@@ -61,10 +62,13 @@ async function desaturateFrame(frame, params) {
   if (method === 'lightness') {
     // Lightness: (max(R,G,B) + min(R,G,B)) / 2
     // Exact per-pixel processing on raw buffer
+    const channels = Number(frame.info.channels);
+    if (!Number.isInteger(channels) || channels < 3) {
+      return { frame, info: { method, intensity, applied: false } };
+    }
     const buf = Buffer.from(frame.data);
-    const channels = frame.info.channels;
     const len = buf.length;
-    for (let i = 0; i < len; i += channels) {
+    for (let i = 0; i + 2 < len; i += channels) {
       const r = buf[i];
       const g = buf[i + 1];
       const b = buf[i + 2];
@@ -93,10 +97,15 @@ async function desaturateFrame(frame, params) {
 }
 
 async function apply(frames, params) {
+  if (!Array.isArray(frames) || frames.length === 0) {
+    return { frames: [], info: [] };
+  }
+  const safeParams = validate(params);
   const out = [];
   const info = [];
   for (const frame of frames) {
-    const res = await desaturateFrame(frame, params);
+    if (!frame || !frame.info) continue;
+    const res = await desaturateFrame(frame, safeParams);
     out.push(res.frame);
     info.push(res.info);
   }

@@ -1,3 +1,5 @@
+'use strict';
+
 /**
  * GeminiProvider — Google Gemini API cho translation & OCR.
  *
@@ -12,8 +14,39 @@ const logger = require('../../shared/logger');
 
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
 const DEFAULT_MODEL = 'gemini-3.5-flash';
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const SAFE_MODEL_RE = /^[a-zA-Z0-9._-]{1,128}$/;
+const MAX_KEY_LEN = 512;
+const MAX_RESPONSE_BYTES = 10 * 1024 * 1024;
+const MAX_BODY_BYTES = 30 * 1024 * 1024;
+const MAX_OCR_IMAGE_BYTES = 20 * 1024 * 1024;
+const MAX_OCR_BATCH_CROPS = 64;
+const MAX_OCR_BATCH_BYTES = 25 * 1024 * 1024;
 
 const FALLBACK_MODELS = ['gemini-3.5-flash-lite', 'gemini-3.6-flash', 'gemini-3.1-flash-lite', 'gemini-flash-lite-latest'];
+
+function redactApiKey(text, extraKey = '') {
+  let out = String(text || '').replace(/([?&]key=)[^&\s'"]+/gi, '$1[REDACTED]');
+  if (extraKey && typeof extraKey === 'string') {
+    out = out.split(extraKey).join('[REDACTED]');
+    const encoded = encodeURIComponent(extraKey);
+    if (encoded && encoded !== extraKey) {
+      out = out.split(encoded).join('[REDACTED]');
+    }
+  }
+  return out;
+}
+
+function encodeModelId(model) {
+  if (typeof model !== 'string' || CONTROL_CHAR_RE.test(model)) {
+    return encodeURIComponent(DEFAULT_MODEL);
+  }
+  const clean = model.trim().replace(/^models\//, '');
+  if (!clean || clean.includes('..') || !SAFE_MODEL_RE.test(clean)) {
+    return encodeURIComponent(DEFAULT_MODEL);
+  }
+  return encodeURIComponent(clean);
+}
 
 class GeminiProvider extends BaseProvider {
   constructor(config = {}) {
@@ -31,7 +64,13 @@ class GeminiProvider extends BaseProvider {
 
   _parseKeys() {
     const raw = this.config.apiKey || this.config.apiKeys || '';
-    return parseApiKeys(raw);
+    if (Array.isArray(raw)) {
+      return raw
+        .filter((k) => typeof k === 'string' && !CONTROL_CHAR_RE.test(k))
+        .map((k) => k.trim())
+        .filter((k) => Boolean(k) && k.length <= MAX_KEY_LEN);
+    }
+    return parseApiKeys(raw).filter((k) => !CONTROL_CHAR_RE.test(k) && k.length <= MAX_KEY_LEN);
   }
 
   _maskKey(key) {
@@ -114,15 +153,22 @@ class GeminiProvider extends BaseProvider {
       ...FALLBACK_MODELS.filter((m) => m !== configuredModel),
     ];
     let modelIdx = 0;
-    const maxAttempts = Math.max(retries * 2, keys.length * 2);
+    const clampedRetries = Math.min(5, Math.max(1, Math.floor(Number(retries) || 3)));
+    const maxAttempts = Math.min(10, Math.max(clampedRetries * 2, Math.min(keys.length, 5) * 2));
 
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       const activeKey = this._getActiveApiKey();
       const activeModel = activeModelsList[modelIdx] || configuredModel;
-      const requestUrl = `${GEMINI_API_BASE}/models/${activeModel}:generateContent?key=${activeKey}`;
+      const requestUrl = `${GEMINI_API_BASE}/models/${encodeModelId(activeModel)}:generateContent?key=${encodeURIComponent(activeKey)}`;
+      const safeConfig = {
+        maxRedirects: 0,
+        maxContentLength: MAX_RESPONSE_BYTES,
+        maxBodyLength: MAX_BODY_BYTES,
+        ...config,
+      };
 
       try {
-        return await axios.post(requestUrl, data, config);
+        return await axios.post(requestUrl, data, safeConfig);
       } catch (err) {
         const status = err.response?.status;
         const errMsg = err.response?.data?.error?.message || err.message || '';
@@ -153,6 +199,12 @@ class GeminiProvider extends BaseProvider {
           continue;
         }
 
+        if (err && typeof err.message === 'string') {
+          err.message = redactApiKey(err.message, activeKey);
+        }
+        if (err && err.config && typeof err.config.url === 'string') {
+          err.config.url = redactApiKey(err.config.url, activeKey);
+        }
         throw err;
       }
     }
@@ -162,6 +214,7 @@ class GeminiProvider extends BaseProvider {
    * Dịch batch text regions bằng Gemini.
    */
   async translate(regions, sourceLang, targetLang, customPrompt) {
+    if (!Array.isArray(regions) || regions.length === 0) return [];
     const keys = this._parseKeys();
     if (keys.length === 0) throw new Error('Gemini API key chưa được cấu hình');
 
@@ -214,7 +267,11 @@ class GeminiProvider extends BaseProvider {
     } catch (_) {
       // Trích xuất JSON array nếu response có text thừa
       const match = raw.match(/\[[\s\S]*\]/) || raw.match(/\{[\s\S]*\}/);
-      parsed = match ? JSON.parse(match[0]) : [];
+      try {
+        parsed = match ? JSON.parse(match[0]) : [];
+      } catch {
+        parsed = [];
+      }
     }
 
     if (parsed && Array.isArray(parsed.translations)) {
@@ -236,6 +293,12 @@ class GeminiProvider extends BaseProvider {
    * OCR một crop ảnh bằng Gemini Vision.
    */
   async ocr(imageBuffer, language) {
+    if (!Buffer.isBuffer(imageBuffer) || imageBuffer.length === 0) {
+      throw new Error('Ảnh OCR không hợp lệ');
+    }
+    if (imageBuffer.length > MAX_OCR_IMAGE_BYTES) {
+      throw new Error('Ảnh OCR vượt quá dung lượng cho phép (tối đa 20 MB)');
+    }
     const keys = this._parseKeys();
     if (keys.length === 0) throw new Error('Gemini API key chưa được cấu hình');
 
@@ -274,7 +337,20 @@ class GeminiProvider extends BaseProvider {
    * Batch OCR: gửi tất cả crops trong 1 request duy nhất.
    */
   async ocrBatch(crops, language) {
-    if (!crops || crops.length === 0) return [];
+    if (!Array.isArray(crops) || crops.length === 0) return [];
+    if (crops.length > MAX_OCR_BATCH_CROPS) {
+      throw new Error(`Số lượng ảnh OCR batch vượt quá giới hạn (${MAX_OCR_BATCH_CROPS})`);
+    }
+    let totalBytes = 0;
+    for (const crop of crops) {
+      if (!Buffer.isBuffer(crop) || crop.length === 0 || crop.length > MAX_OCR_IMAGE_BYTES) {
+        throw new Error('Ảnh OCR trong batch không hợp lệ hoặc vượt quá kích thước');
+      }
+      totalBytes += crop.length;
+      if (totalBytes > MAX_OCR_BATCH_BYTES) {
+        throw new Error('Tổng dung lượng OCR batch vượt quá 25 MB');
+      }
+    }
     if (crops.length === 1) {
       const single = await this.ocr(crops[0], language);
       return [single];
@@ -345,15 +421,26 @@ class GeminiProvider extends BaseProvider {
 
     for (const key of keys) {
       try {
-        const url = `${GEMINI_API_BASE}/models/${model}:generateContent?key=${key}`;
+        const url = `${GEMINI_API_BASE}/models/${encodeModelId(model)}:generateContent?key=${encodeURIComponent(key)}`;
         await axios.post(url, {
           contents: [{ parts: [{ text: 'Hello' }] }],
           generationConfig: { maxOutputTokens: 5 },
-        }, { timeout: 12_000 });
+        }, {
+          timeout: 12_000,
+          maxRedirects: 0,
+          maxContentLength: MAX_RESPONSE_BYTES,
+          maxBodyLength: MAX_BODY_BYTES,
+        });
         results.push({ key, success: true });
       } catch (err) {
         const { formatProviderError } = require('./index');
-        const errMsg = formatProviderError(err, { model });
+        if (err && typeof err.message === 'string') {
+          err.message = redactApiKey(err.message, key);
+        }
+        if (err?.config && typeof err.config.url === 'string') {
+          err.config.url = redactApiKey(err.config.url, key);
+        }
+        const errMsg = redactApiKey(formatProviderError(err, { model }), key);
         results.push({ key, success: false, error: errMsg });
       }
     }

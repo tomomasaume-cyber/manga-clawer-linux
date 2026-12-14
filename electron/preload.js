@@ -1,4 +1,89 @@
+'use strict';
+
 const { contextBridge, ipcRenderer, webFrame } = require('electron');
+
+const DISALLOWED_OPTION_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function safeSpreadOptions(opts) {
+  if (!opts || typeof opts !== 'object' || Array.isArray(opts)) return {};
+  const clean = {};
+  for (const key of Object.keys(opts)) {
+    if (DISALLOWED_OPTION_KEYS.has(key)) continue;
+    clean[key] = opts[key];
+  }
+  return clean;
+}
+
+const ALLOWED_EVENT_CHANNELS = new Set([
+  'window:zoomChanged',
+  'duplicate:scan-progress',
+  'app:testConnectorProgress',
+  'manga:bulkScanProgress',
+  'manga:comicvnMoiNhatProgress',
+  'manga:splitProgress',
+  'manga:deskewProgress',
+  'manga:cropProgress',
+  'imagePipeline:progress',
+  'upscale:progress',
+  'compress:progress',
+  'manga:log',
+  'manga:pluginConsole',
+  'manga:downloadProgress',
+  'manga:streamingChapterEvent',
+  'manga:exportCbzProgress',
+  'manga:convertImagesProgress',
+  'manga:renameProgress',
+  'manga:exportPdfFromDirProgress',
+  'manga:exportpdfProgress',
+  'manga:combineCbzProgress',
+  'manga:splitCbzProgress',
+  'manga:cbzLoadProgress',
+  'update:downloadProgress',
+  'branding:changed',
+  'plugin:analyzeProgress',
+  'kindle:progress',
+  'translate:autoProcessProgress',
+  'translate:ollamaPullProgress',
+  'translate:progress',
+  'translate:chapterProgress',
+  'translate:chapterPageDone',
+  'translate:chapterStepDone',
+  'translate:modelDownloadProgress',
+  'workflow:event',
+  'workflow:scheduleUpdated',
+  'ebook:convertProgress',
+  'ebook:batchProgress',
+  'ebook:toolProgress',
+  'ebook:packProgress',
+  'extras:progress',
+  'gdrive:progress',
+  'gdrive:metadataProgress',
+  'gdrive:exportProgress',
+  'gdrive:downloadProgress',
+  'gdrive:viewChanged',
+  'gdrive:readProgress',
+  'gdrive:readCacheCleared',
+]);
+
+function subscribeChannel(channel, callback) {
+  if (typeof channel !== 'string' || !ALLOWED_EVENT_CHANNELS.has(channel) || typeof callback !== 'function') {
+    return () => {};
+  }
+  const listener = (_event, data) => {
+    try {
+      callback(data);
+    } catch {
+      /* ignore renderer listener errors */
+    }
+  };
+  ipcRenderer.on(channel, listener);
+  let active = true;
+  return () => {
+    if (!active) return;
+    active = false;
+    ipcRenderer.removeListener(channel, listener);
+  };
+}
 
 const api = {
   minimize: () => ipcRenderer.send('window:minimize'),
@@ -17,12 +102,7 @@ const api = {
   stepZoom: (direction, source = 'ui') =>
     ipcRenderer.invoke('window:stepZoom', { direction, source }),
   resetZoom: (source = 'ui') => ipcRenderer.invoke('window:resetZoom', { source }),
-  onZoomChanged: (callback) => {
-    if (typeof callback !== 'function') return () => {};
-    const listener = (_event, payload) => callback(payload);
-    ipcRenderer.on('window:zoomChanged', listener);
-    return () => ipcRenderer.removeListener('window:zoomChanged', listener);
-  },
+  onZoomChanged: (callback) => subscribeChannel('window:zoomChanged', callback),
   setTaskbarProgress: (progress, mode) => ipcRenderer.send('window:setProgressBar', { progress, mode }),
   showDesktopNotification: (payload) => ipcRenderer.invoke('app:notify', payload),
   readClipboardText: () => ipcRenderer.invoke('clipboard:readText'),
@@ -42,11 +122,7 @@ const api = {
   listImportedImages: (payload) => ipcRenderer.invoke('duplicate:listFiles', payload),
   duplicateScan: (payload) => ipcRenderer.invoke('duplicate:scan', payload),
   duplicateCancelScan: () => ipcRenderer.invoke('duplicate:cancel-scan'),
-  onDuplicateScanProgress: (callback) => {
-    const listener = (event, data) => callback(data);
-    ipcRenderer.on('duplicate:scan-progress', listener);
-    return () => ipcRenderer.removeListener('duplicate:scan-progress', listener);
-  },
+  onDuplicateScanProgress: (callback) => subscribeChannel('duplicate:scan-progress', callback),
   duplicateReadPreview: (filePath) => ipcRenderer.invoke('duplicate:readPreview', { filePath }),
   readImagePreview: (filePath) => ipcRenderer.invoke('duplicate:readPreview', { filePath }),
   duplicateDeleteFiles: (allowedRoots, paths) =>
@@ -62,15 +138,10 @@ const api = {
   testConnector: (siteId, activeDomain) => ipcRenderer.invoke('app:testConnector', { siteId, activeDomain }),
   cancelTestConnector: (siteId) =>
     ipcRenderer.invoke('app:cancelTestConnector', siteId ? { siteId } : {}),
-  onTestConnectorProgress: (callback) => {
-    if (typeof callback !== 'function') return () => {};
-    const listener = (_event, data) => callback(data);
-    ipcRenderer.on('app:testConnectorProgress', listener);
-    return () => ipcRenderer.removeListener('app:testConnectorProgress', listener);
-  },
+  onTestConnectorProgress: (callback) => subscribeChannel('app:testConnectorProgress', callback),
   detectSiteFromUrl: (url) => ipcRenderer.invoke('app:detectSiteFromUrl', url),
   loadManga: (site, url, opts) =>
-    ipcRenderer.invoke('manga:load', { site, url, ...(opts && typeof opts === 'object' ? opts : {}) }),
+    ipcRenderer.invoke('manga:load', { ...safeSpreadOptions(opts), site, url }),
   fetchLatestUpdates: (payload) => ipcRenderer.invoke('manga:fetchLatestUpdates', payload),
   cancelLatestUpdates: () => ipcRenderer.invoke('manga:cancelLatestUpdates'),
   fetchComicvnMoiNhat: (payload) =>
@@ -80,18 +151,9 @@ const api = {
   getBulkScanSessions: () => ipcRenderer.invoke('bulkScan:getSessions'),
   saveBulkScanSession: (siteId, session) =>
     ipcRenderer.invoke('bulkScan:saveSession', { siteId, session }),
-  subscribeBulkScanProgress: (callback) => {
-    if (typeof callback !== 'function') return () => {};
-    const handler = (_event, p) => callback(p);
-    ipcRenderer.on('manga:bulkScanProgress', handler);
-    return () => ipcRenderer.removeListener('manga:bulkScanProgress', handler);
-  },
-  subscribeComicvnMoiNhatProgress: (callback) => {
-    if (typeof callback !== 'function') return () => {};
-    const handler = (_event, data) => callback(data);
-    ipcRenderer.on('manga:comicvnMoiNhatProgress', handler);
-    return () => ipcRenderer.removeListener('manga:comicvnMoiNhatProgress', handler);
-  },
+  subscribeBulkScanProgress: (callback) => subscribeChannel('manga:bulkScanProgress', callback),
+  subscribeComicvnMoiNhatProgress: (callback) =>
+    subscribeChannel('manga:comicvnMoiNhatProgress', callback),
   fetchMangadexCovers: (urlOrId) => ipcRenderer.invoke('manga:fetchMangadexCovers', { urlOrId }),
   downloadMangadexCovers: (covers, directory, mangaTitle) => 
     ipcRenderer.invoke('manga:downloadMangadexCovers', { covers, directory, mangaTitle }),
@@ -122,6 +184,7 @@ const api = {
       baseSaveDir,
       force: options?.force === true,
     }),
+  filterExistingPaths: (paths) => ipcRenderer.invoke('manga:filterExistingPaths', { paths }),
   /** Cover CDN (Comix static + CF): tải trong main kèm cookie Flare → data URL. */
   fetchRemoteImageAsDataUrl: (imageUrl) =>
     ipcRenderer.invoke('manga:fetchRemoteImageAsDataUrl', imageUrl),
@@ -172,29 +235,17 @@ const api = {
   scanForSplit: (payload) => ipcRenderer.invoke('manga:scanForSplit', payload),
   splitDoublePages: (payload) => ipcRenderer.invoke('manga:splitDoublePages', payload),
   cancelSplitDoublePages: () => ipcRenderer.invoke('manga:cancelSplitDoublePages'),
-  subscribeSplitProgress: (callback) => {
-    const listener = (_event, data) => callback(data);
-    ipcRenderer.on('manga:splitProgress', listener);
-    return () => ipcRenderer.removeListener('manga:splitProgress', listener);
-  },
+  subscribeSplitProgress: (callback) => subscribeChannel('manga:splitProgress', callback),
   scanForDeskew: (payload) => ipcRenderer.invoke('manga:scanForDeskew', payload),
   deskewImages: (payload) => ipcRenderer.invoke('manga:deskewImages', payload),
   cancelDeskew: () => ipcRenderer.invoke('manga:cancelDeskew'),
   previewDeskew: (payload) => ipcRenderer.invoke('manga:previewDeskew', payload),
-  subscribeDeskewProgress: (callback) => {
-    const listener = (_event, data) => callback(data);
-    ipcRenderer.on('manga:deskewProgress', listener);
-    return () => ipcRenderer.removeListener('manga:deskewProgress', listener);
-  },
+  subscribeDeskewProgress: (callback) => subscribeChannel('manga:deskewProgress', callback),
   scanForCrop: (payload) => ipcRenderer.invoke('manga:scanForCrop', payload),
   cropImages: (payload) => ipcRenderer.invoke('manga:cropImages', payload),
   cancelCrop: () => ipcRenderer.invoke('manga:cancelCrop'),
   previewCrop: (payload) => ipcRenderer.invoke('manga:previewCrop', payload),
-  subscribeCropProgress: (callback) => {
-    const listener = (_event, data) => callback(data);
-    ipcRenderer.on('manga:cropProgress', listener);
-    return () => ipcRenderer.removeListener('manga:cropProgress', listener);
-  },
+  subscribeCropProgress: (callback) => subscribeChannel('manga:cropProgress', callback),
   pipelineScan: (payload) => ipcRenderer.invoke('imagePipeline:scan', payload),
   pipelineAnalyze: (payload) => ipcRenderer.invoke('imagePipeline:analyze', payload),
   pipelinePreview: (payload) => ipcRenderer.invoke('imagePipeline:preview', payload),
@@ -202,22 +253,14 @@ const api = {
   pipelineCancel: () => ipcRenderer.invoke('imagePipeline:cancel'),
   pipelineExportTemplate: (payload) => ipcRenderer.invoke('imagePipeline:exportTemplate', payload),
   pipelineImportTemplate: () => ipcRenderer.invoke('imagePipeline:importTemplate'),
-  subscribePipelineProgress: (callback) => {
-    const listener = (_event, data) => callback(data);
-    ipcRenderer.on('imagePipeline:progress', listener);
-    return () => ipcRenderer.removeListener('imagePipeline:progress', listener);
-  },
+  subscribePipelineProgress: (callback) => subscribeChannel('imagePipeline:progress', callback),
 
   // Upscale
   upscaleListModels: () => ipcRenderer.invoke('upscale:listModels'),
   upscaleCheckBinary: (engineId) => ipcRenderer.invoke('upscale:checkBinary', engineId),
   upscaleStart: (payload) => ipcRenderer.invoke('upscale:start', payload),
   upscaleCancel: () => ipcRenderer.invoke('upscale:cancel'),
-  subscribeUpscaleProgress: (callback) => {
-    const listener = (_event, data) => callback(data);
-    ipcRenderer.on('upscale:progress', listener);
-    return () => ipcRenderer.removeListener('upscale:progress', listener);
-  },
+  subscribeUpscaleProgress: (callback) => subscribeChannel('upscale:progress', callback),
   upscaleDownloadEngine: (engineId) => ipcRenderer.invoke('upscale:downloadEngine', engineId),
   upscaleGetGpuList: () => ipcRenderer.invoke('upscale:getGpuList'),
   upscaleGetHardwareInfo: () => ipcRenderer.invoke('upscale:getHardwareInfo'),
@@ -225,11 +268,7 @@ const api = {
   compressScan: (payload) => ipcRenderer.invoke('compress:scan', payload),
   compressStart: (payload) => ipcRenderer.invoke('compress:start', payload),
   compressCancel: () => ipcRenderer.invoke('compress:cancel'),
-  subscribeCompressProgress: (callback) => {
-    const listener = (_event, data) => callback(data);
-    ipcRenderer.on('compress:progress', listener);
-    return () => ipcRenderer.removeListener('compress:progress', listener);
-  },
+  subscribeCompressProgress: (callback) => subscribeChannel('compress:progress', callback),
   getFileSize: (filePath) => ipcRenderer.invoke('fs:getFileSize', filePath),
   getFolderSize: (dir) => ipcRenderer.invoke('fs:getFolderSize', dir),
   getReadCacheSummary: (payload) => ipcRenderer.invoke('cache:getSummary', payload),
@@ -237,79 +276,33 @@ const api = {
   openPath: (targetPath) => ipcRenderer.invoke('shell:openPath', targetPath),
   downloadChapter: (payload) => ipcRenderer.invoke('manga:downloadChapter', payload),
   abortDownload: () => ipcRenderer.send('manga:abortDownload'),
+  getDownloadBandwidthLimit: () => ipcRenderer.invoke('download:getBandwidthLimit'),
+  setDownloadBandwidthLimit: (limitKBps) => ipcRenderer.invoke('download:setBandwidthLimit', { limitKBps }),
 
-  subscribeMangaLog: (callback) => {
-    const listener = (_event, data) => callback(data);
-    ipcRenderer.on('manga:log', listener);
-    return () => ipcRenderer.removeListener('manga:log', listener);
-  },
+  subscribeMangaLog: (callback) => subscribeChannel('manga:log', callback),
 
   /** Plugin sandbox console.* — tab Cập nhật (JS plugin). */
-  subscribePluginConsole: (callback) => {
-    const listener = (_event, data) => callback(data);
-    ipcRenderer.on('manga:pluginConsole', listener);
-    return () => ipcRenderer.removeListener('manga:pluginConsole', listener);
-  },
+  subscribePluginConsole: (callback) => subscribeChannel('manga:pluginConsole', callback),
 
-  subscribeDownloadProgress: (callback) => {
-    const listener = (_event, data) => callback(data);
-    ipcRenderer.on('manga:downloadProgress', listener);
-    return () => ipcRenderer.removeListener('manga:downloadProgress', listener);
-  },
+  subscribeDownloadProgress: (callback) => subscribeChannel('manga:downloadProgress', callback),
 
-  subscribeStreamingChapterEvent: (callback) => {
-    const listener = (_event, data) => callback(data);
-    ipcRenderer.on('manga:streamingChapterEvent', listener);
-    return () => ipcRenderer.removeListener('manga:streamingChapterEvent', listener);
-  },
+  subscribeStreamingChapterEvent: (callback) => subscribeChannel('manga:streamingChapterEvent', callback),
 
-  subscribeExportCbzProgress: (callback) => {
-    const listener = (_event, data) => callback(data);
-    ipcRenderer.on('manga:exportCbzProgress', listener);
-    return () => ipcRenderer.removeListener('manga:exportCbzProgress', listener);
-  },
+  subscribeExportCbzProgress: (callback) => subscribeChannel('manga:exportCbzProgress', callback),
 
-  subscribeConvertImagesProgress: (callback) => {
-    const listener = (_event, data) => callback(data);
-    ipcRenderer.on('manga:convertImagesProgress', listener);
-    return () => ipcRenderer.removeListener('manga:convertImagesProgress', listener);
-  },
+  subscribeConvertImagesProgress: (callback) => subscribeChannel('manga:convertImagesProgress', callback),
 
-  subscribeRenameProgress: (callback) => {
-    const listener = (_event, data) => callback(data);
-    ipcRenderer.on('manga:renameProgress', listener);
-    return () => ipcRenderer.removeListener('manga:renameProgress', listener);
-  },
+  subscribeRenameProgress: (callback) => subscribeChannel('manga:renameProgress', callback),
 
-  subscribeExportPdfFromDirProgress: (callback) => {
-    const listener = (_event, data) => callback(data);
-    ipcRenderer.on('manga:exportPdfFromDirProgress', listener);
-    return () => ipcRenderer.removeListener('manga:exportPdfFromDirProgress', listener);
-  },
+  subscribeExportPdfFromDirProgress: (callback) => subscribeChannel('manga:exportPdfFromDirProgress', callback),
 
-  subscribeExportpdfProgress: (callback) => {
-    const listener = (_event, data) => callback(data);
-    ipcRenderer.on('manga:exportpdfProgress', listener);
-    return () => ipcRenderer.removeListener('manga:exportpdfProgress', listener);
-  },
+  subscribeExportpdfProgress: (callback) => subscribeChannel('manga:exportpdfProgress', callback),
 
-  subscribeCombineCbzProgress: (cb) => {
-    const listener = (_e, data) => cb(data);
-    ipcRenderer.on('manga:combineCbzProgress', listener);
-    return () => ipcRenderer.removeListener('manga:combineCbzProgress', listener);
-  },
+  subscribeCombineCbzProgress: (cb) => subscribeChannel('manga:combineCbzProgress', cb),
 
-  subscribeSplitCbzProgress: (cb) => {
-    const listener = (_e, data) => cb(data);
-    ipcRenderer.on('manga:splitCbzProgress', listener);
-    return () => ipcRenderer.removeListener('manga:splitCbzProgress', listener);
-  },
+  subscribeSplitCbzProgress: (cb) => subscribeChannel('manga:splitCbzProgress', cb),
 
-  subscribeCbzLoadProgress: (cb) => {
-    const listener = (_e, data) => cb(data);
-    ipcRenderer.on('manga:cbzLoadProgress', listener);
-    return () => ipcRenderer.removeListener('manga:cbzLoadProgress', listener);
-  },
+  subscribeCbzLoadProgress: (cb) => subscribeChannel('manga:cbzLoadProgress', cb),
 
   openExternal: (url) => ipcRenderer.invoke('shell:openExternal', url),
 
@@ -329,22 +322,14 @@ const api = {
   checkUpdate: (versionJsonUrl) => ipcRenderer.invoke('update:check', { versionJsonUrl }),
   downloadUpdate: (downloadInfo) => ipcRenderer.invoke('update:download', { downloadInfo }),
   installUpdate: (filePath) => ipcRenderer.invoke('update:install', { filePath }),
-  subscribeUpdateDownloadProgress: (callback) => {
-    const listener = (_event, data) => callback(data);
-    ipcRenderer.on('update:downloadProgress', listener);
-    return () => ipcRenderer.removeListener('update:downloadProgress', listener);
-  },
+  subscribeUpdateDownloadProgress: (callback) => subscribeChannel('update:downloadProgress', callback),
 
   // Branding Customization
   getBranding: () => ipcRenderer.invoke('branding:get'),
   setBranding: (payload) => ipcRenderer.invoke('branding:set', payload),
   resetBranding: () => ipcRenderer.invoke('branding:reset'),
   pickBrandingIconFile: () => ipcRenderer.invoke('branding:pickIconFile'),
-  subscribeBrandingChanged: (callback) => {
-    const listener = (_event, config) => callback(config);
-    ipcRenderer.on('branding:changed', listener);
-    return () => ipcRenderer.removeListener('branding:changed', listener);
-  },
+  subscribeBrandingChanged: (callback) => subscribeChannel('branding:changed', callback),
 
   // JS Plugin Management
   listPlugins: () => ipcRenderer.invoke('plugin:list'),
@@ -362,21 +347,16 @@ const api = {
 
   // Plugin Auto-Generator
   analyzeMangaPage: (url, opts) =>
-    ipcRenderer.invoke('plugin:analyzeMangaPage', { url, ...(opts && typeof opts === 'object' ? opts : {}) }),
+    ipcRenderer.invoke('plugin:analyzeMangaPage', { ...safeSpreadOptions(opts), url }),
   analyzeChapterPage: (chapterUrl, baseUrl, opts) =>
-    ipcRenderer.invoke('plugin:analyzeChapterPage', { chapterUrl, baseUrl, ...(opts && typeof opts === 'object' ? opts : {}) }),
-  subscribePluginAnalyzeProgress: (callback) => {
-    if (typeof callback !== 'function') return () => {};
-    const listener = (_event, data) => callback(data);
-    ipcRenderer.on('plugin:analyzeProgress', listener);
-    return () => ipcRenderer.removeListener('plugin:analyzeProgress', listener);
-  },
+    ipcRenderer.invoke('plugin:analyzeChapterPage', { ...safeSpreadOptions(opts), chapterUrl, baseUrl }),
+  subscribePluginAnalyzeProgress: (callback) => subscribeChannel('plugin:analyzeProgress', callback),
   generatePluginSource: (siteInfo, detected, opts) =>
-    ipcRenderer.invoke('plugin:generateSource', { siteInfo, detected, ...(opts && typeof opts === 'object' ? opts : {}) }),
+    ipcRenderer.invoke('plugin:generateSource', { ...safeSpreadOptions(opts), siteInfo, detected }),
   testGeneratedPlugin: (payload) =>
-    ipcRenderer.invoke('plugin:testGeneratedSource', payload || {}),
+    ipcRenderer.invoke('plugin:testGeneratedSource', safeSpreadOptions(payload)),
   generateAndInstallPlugin: (siteInfo, detected, customSource, opts) =>
-    ipcRenderer.invoke('plugin:generateAndInstall', { siteInfo, detected, customSource, ...(opts && typeof opts === 'object' ? opts : {}) }),
+    ipcRenderer.invoke('plugin:generateAndInstall', { ...safeSpreadOptions(opts), siteInfo, detected, customSource }),
 
   // Send to Kindle (Amazon web-upload)
   sendToKindleIsLoggedIn: () => ipcRenderer.invoke('kindle:isLoggedIn'),
@@ -388,12 +368,7 @@ const api = {
   sendToKindleSendFile: (payload) => ipcRenderer.invoke('kindle:sendFile', payload),
   sendToKindlePickFiles: () => ipcRenderer.invoke('kindle:pickFiles'),
   sendToKindleStatFiles: (payload) => ipcRenderer.invoke('kindle:statFiles', payload),
-  subscribeSendToKindleProgress: (callback) => {
-    if (typeof callback !== 'function') return () => {};
-    const listener = (_event, data) => callback(data);
-    ipcRenderer.on('kindle:progress', listener);
-    return () => ipcRenderer.removeListener('kindle:progress', listener);
-  },
+  subscribeSendToKindleProgress: (callback) => subscribeChannel('kindle:progress', callback),
 
   // ─── Manga Translation Pipeline ───
   translateGetSettings: () => ipcRenderer.invoke('translate:getSettings'),
@@ -448,50 +423,15 @@ const api = {
   translateStartAutoProcess: (payload) => ipcRenderer.invoke('translate:startAutoProcess', payload),
   translateCancelAutoProcess: () => ipcRenderer.invoke('translate:cancelAutoProcess'),
   translateGetAutoProcessStatus: () => ipcRenderer.invoke('translate:getAutoProcessStatus'),
-  subscribeAutoProcessProgress: (callback) => {
-    if (typeof callback !== 'function') return () => {};
-    const listener = (_event, data) => callback(data);
-    ipcRenderer.on('translate:autoProcessProgress', listener);
-    return () => ipcRenderer.removeListener('translate:autoProcessProgress', listener);
-  },
+  subscribeAutoProcessProgress: (callback) => subscribeChannel('translate:autoProcessProgress', callback),
 
-  subscribeOllamaPullProgress: (callback) => {
-    if (typeof callback !== 'function') return () => {};
-    const listener = (_event, data) => callback(data);
-    ipcRenderer.on('translate:ollamaPullProgress', listener);
-    return () => ipcRenderer.removeListener('translate:ollamaPullProgress', listener);
-  },
+  subscribeOllamaPullProgress: (callback) => subscribeChannel('translate:ollamaPullProgress', callback),
 
-  subscribeTranslateProgress: (callback) => {
-    if (typeof callback !== 'function') return () => {};
-    const listener = (_event, data) => callback(data);
-    ipcRenderer.on('translate:progress', listener);
-    return () => ipcRenderer.removeListener('translate:progress', listener);
-  },
-  subscribeTranslateChapterProgress: (callback) => {
-    if (typeof callback !== 'function') return () => {};
-    const listener = (_event, data) => callback(data);
-    ipcRenderer.on('translate:chapterProgress', listener);
-    return () => ipcRenderer.removeListener('translate:chapterProgress', listener);
-  },
-  subscribeTranslateChapterPageDone: (callback) => {
-    if (typeof callback !== 'function') return () => {};
-    const listener = (_event, data) => callback(data);
-    ipcRenderer.on('translate:chapterPageDone', listener);
-    return () => ipcRenderer.removeListener('translate:chapterPageDone', listener);
-  },
-  subscribeTranslateChapterStepDone: (callback) => {
-    if (typeof callback !== 'function') return () => {};
-    const listener = (_event, data) => callback(data);
-    ipcRenderer.on('translate:chapterStepDone', listener);
-    return () => ipcRenderer.removeListener('translate:chapterStepDone', listener);
-  },
-  subscribeModelDownloadProgress: (callback) => {
-    if (typeof callback !== 'function') return () => {};
-    const listener = (_event, data) => callback(data);
-    ipcRenderer.on('translate:modelDownloadProgress', listener);
-    return () => ipcRenderer.removeListener('translate:modelDownloadProgress', listener);
-  },
+  subscribeTranslateProgress: (callback) => subscribeChannel('translate:progress', callback),
+  subscribeTranslateChapterProgress: (callback) => subscribeChannel('translate:chapterProgress', callback),
+  subscribeTranslateChapterPageDone: (callback) => subscribeChannel('translate:chapterPageDone', callback),
+  subscribeTranslateChapterStepDone: (callback) => subscribeChannel('translate:chapterStepDone', callback),
+  subscribeModelDownloadProgress: (callback) => subscribeChannel('translate:modelDownloadProgress', callback),
   getSystemMetrics: () => ipcRenderer.invoke('system:getMetrics'),
 
   // Workflow Automation API
@@ -501,13 +441,16 @@ const api = {
   workflowGetRun: (payload) => ipcRenderer.invoke('workflow:getRun', payload),
   workflowDetectGoogleDrive: () => ipcRenderer.invoke('workflow:detectGoogleDrive'),
   workflowTestGoogleDriveToken: (payload) => ipcRenderer.invoke('workflow:testGoogleDriveToken', payload),
-  subscribeWorkflowEvent: (callback) => {
-    if (typeof callback !== 'function') return () => {};
-    const listener = (_event, data) => callback(data);
-    ipcRenderer.on('workflow:event', listener);
-    return () => ipcRenderer.removeListener('workflow:event', listener);
-  },
+  subscribeWorkflowEvent: (callback) => subscribeChannel('workflow:event', callback),
   onWorkflowEvent: (callback) => api.subscribeWorkflowEvent(callback),
+  workflowScheduleList: () => ipcRenderer.invoke('workflow:scheduleList'),
+  workflowScheduleUpsert: (payload) => ipcRenderer.invoke('workflow:scheduleUpsert', payload),
+  workflowScheduleSyncGraph: (payload) => ipcRenderer.invoke('workflow:scheduleSyncGraph', payload),
+  workflowScheduleDelete: (payload) => ipcRenderer.invoke('workflow:scheduleDelete', payload),
+  workflowScheduleRunNow: (payload) => ipcRenderer.invoke('workflow:scheduleRunNow', payload),
+  workflowScheduleHistory: (payload) => ipcRenderer.invoke('workflow:scheduleHistory', payload),
+  workflowScheduleClearHistory: (payload) => ipcRenderer.invoke('workflow:scheduleClearHistory', payload),
+  subscribeWorkflowScheduleUpdated: (callback) => subscribeChannel('workflow:scheduleUpdated', callback),
 
   // Ebook Studio & Format Converter API
   ebookSelectFiles: () => ipcRenderer.invoke('ebook:selectFiles'),
@@ -519,30 +462,10 @@ const api = {
   ebookCancel: () => ipcRenderer.invoke('ebook:cancel'),
   ebookScanMangaDir: (dir) => ipcRenderer.invoke('ebook:scanMangaDir', { dir }),
   ebookPackManga: (payload) => ipcRenderer.invoke('ebook:packManga', payload),
-  subscribeEbookConvertProgress: (callback) => {
-    if (typeof callback !== 'function') return () => {};
-    const listener = (_event, data) => callback(data);
-    ipcRenderer.on('ebook:convertProgress', listener);
-    return () => ipcRenderer.removeListener('ebook:convertProgress', listener);
-  },
-  subscribeEbookBatchProgress: (callback) => {
-    if (typeof callback !== 'function') return () => {};
-    const listener = (_event, data) => callback(data);
-    ipcRenderer.on('ebook:batchProgress', listener);
-    return () => ipcRenderer.removeListener('ebook:batchProgress', listener);
-  },
-  subscribeEbookToolProgress: (callback) => {
-    if (typeof callback !== 'function') return () => {};
-    const listener = (_event, data) => callback(data);
-    ipcRenderer.on('ebook:toolProgress', listener);
-    return () => ipcRenderer.removeListener('ebook:toolProgress', listener);
-  },
-  subscribeEbookPackProgress: (callback) => {
-    if (typeof callback !== 'function') return () => {};
-    const listener = (_event, data) => callback(data);
-    ipcRenderer.on('ebook:packProgress', listener);
-    return () => ipcRenderer.removeListener('ebook:packProgress', listener);
-  },
+  subscribeEbookConvertProgress: (callback) => subscribeChannel('ebook:convertProgress', callback),
+  subscribeEbookBatchProgress: (callback) => subscribeChannel('ebook:batchProgress', callback),
+  subscribeEbookToolProgress: (callback) => subscribeChannel('ebook:toolProgress', callback),
+  subscribeEbookPackProgress: (callback) => subscribeChannel('ebook:packProgress', callback),
 
   // Extras (On-demand AI & Upscale Binaries)
   extrasGetStatus: () => ipcRenderer.invoke('extras:getStatus'),
@@ -552,13 +475,72 @@ const api = {
   extrasStartDownload: (overrideUrl) => ipcRenderer.invoke('extras:startDownload', { overrideUrl }),
   extrasCancel: () => ipcRenderer.invoke('extras:cancel'),
   extrasDelete: () => ipcRenderer.invoke('extras:delete'),
-  onExtrasProgress: (callback) => {
-    if (typeof callback !== 'function') return () => {};
-    const listener = (_event, data) => callback(data);
-    ipcRenderer.on('extras:progress', listener);
-    return () => ipcRenderer.removeListener('extras:progress', listener);
-  },
+  onExtrasProgress: (callback) => subscribeChannel('extras:progress', callback),
+
+  // Google Drive manga library
+  gdriveGetStatus: () => ipcRenderer.invoke('gdrive:getStatus'),
+  gdriveSaveCredentials: (clientId, clientSecret) =>
+    ipcRenderer.invoke('gdrive:saveCredentials', { clientId, clientSecret }),
+  gdriveConnect: () => ipcRenderer.invoke('gdrive:connect'),
+  gdriveCancelConnect: () => ipcRenderer.invoke('gdrive:cancelConnect'),
+  gdriveDisconnect: (forgetCredentials = false) => ipcRenderer.invoke('gdrive:disconnect', { forgetCredentials }),
+  gdriveGetView: () => ipcRenderer.invoke('gdrive:getView'),
+  gdriveListFolders: (folderId = 'sharedWithMe') => ipcRenderer.invoke('gdrive:listFolders', { folderId }),
+  gdriveAddSource: (type, input, label) => ipcRenderer.invoke('gdrive:addSource', { type, input, label }),
+  gdriveAddSources: (items) => ipcRenderer.invoke('gdrive:addSources', { items }),
+  gdriveRemoveSource: (id, opts = {}) =>
+    ipcRenderer.invoke('gdrive:removeSource', { id, purge: Boolean(opts && opts.purge) }),
+  gdriveSync: (full = false) => ipcRenderer.invoke('gdrive:sync', { full }),
+  gdriveCancelSync: () => ipcRenderer.invoke('gdrive:cancelSync'),
+  gdriveCheckAccess: (seriesId) => ipcRenderer.invoke('gdrive:checkAccess', { seriesId }),
+  gdriveOpenVolume: (fileId) => ipcRenderer.invoke('gdrive:openVolume', { fileId }),
+  gdriveDownload: (seriesId, fileIds, saveDir) => ipcRenderer.invoke('gdrive:download', { seriesId, fileIds, saveDir }),
+  gdriveListDownloads: () => ipcRenderer.invoke('gdrive:listDownloads'),
+  gdriveCancelDownload: (jobId = 'all') => ipcRenderer.invoke('gdrive:cancelDownload', { jobId }),
+  gdriveMarkUpdatesSeen: (ids = 'all') => ipcRenderer.invoke('gdrive:markUpdatesSeen', { ids }),
+  gdriveMarkSeriesSeen: (seriesId) => ipcRenderer.invoke('gdrive:markSeriesSeen', { seriesId }),
+  gdriveGetCover: (seriesId) => ipcRenderer.invoke('gdrive:getCover', { seriesId }),
+  gdriveExportCatalog: (opts) => ipcRenderer.invoke('gdrive:exportCatalog', safeSpreadOptions(opts)),
+  gdriveCancelExport: () => ipcRenderer.invoke('gdrive:cancelExport'),
+  gdriveImportCatalog: (force = false) => ipcRenderer.invoke('gdrive:importCatalog', { force }),
+  gdriveClearReadCache: () => ipcRenderer.invoke('gdrive:clearReadCache'),
+  gdriveListReadCache: () => ipcRenderer.invoke('gdrive:listReadCache'),
+  gdriveDeleteReadCacheFile: (filePath) => ipcRenderer.invoke('gdrive:deleteReadCacheFile', { filePath }),
+  gdriveGetMetadataStatus: () => ipcRenderer.invoke('gdrive:getMetadataStatus'),
+  gdriveSaveMetadataSettings: (settings) => ipcRenderer.invoke('gdrive:saveMetadataSettings', safeSpreadOptions(settings)),
+  gdriveFetchMetadata: (opts) => ipcRenderer.invoke('gdrive:fetchMetadata', safeSpreadOptions(opts)),
+  gdriveFetchSeriesMetadata: (seriesId, opts) =>
+    ipcRenderer.invoke('gdrive:fetchSeriesMetadata', { ...safeSpreadOptions(opts), seriesId }),
+  gdriveCancelMetadataFetch: () => ipcRenderer.invoke('gdrive:cancelMetadataFetch'),
+  gdriveSaveSeriesMetadata: (seriesId, metadata) =>
+    ipcRenderer.invoke('gdrive:saveSeriesMetadata', { seriesId, metadata }),
+  gdriveDeleteSeriesMetadata: (seriesId) =>
+    ipcRenderer.invoke('gdrive:deleteSeriesMetadata', { seriesId }),
+  subscribeGDriveProgress: (cb) => subscribeChannel('gdrive:progress', cb),
+  subscribeGDriveMetadataProgress: (cb) => subscribeChannel('gdrive:metadataProgress', cb),
+  subscribeGDriveExportProgress: (cb) => subscribeChannel('gdrive:exportProgress', cb),
+  subscribeGDriveDownloadProgress: (cb) => subscribeChannel('gdrive:downloadProgress', cb),
+  subscribeGDriveViewChanged: (cb) => subscribeChannel('gdrive:viewChanged', cb),
+  subscribeGDriveReadProgress: (cb) => subscribeChannel('gdrive:readProgress', cb),
+  subscribeGDriveReadCacheCleared: (cb) => subscribeChannel('gdrive:readCacheCleared', cb),
+
+  // ── System Tray & Diagnostic Logs ─────────────────────────────────────────
+  getTraySettings: () => ipcRenderer.invoke('system:getTraySettings'),
+  setTraySettings: (minimizeToTray) => ipcRenderer.invoke('system:setTraySettings', { minimizeToTray }),
+  getDiagnosticsInfo: () => ipcRenderer.invoke('diagnostics:getInfo'),
+  openLogsFolder: () => ipcRenderer.invoke('diagnostics:openLogsFolder'),
+  exportDiagnosticBundle: () => ipcRenderer.invoke('diagnostics:exportBundle'),
+
+  // ── Persistent Store (Main-process atomic file store) ───────────────────
+  storeGetAll: () => ipcRenderer.invoke('store:getAll'),
+  storeGet: (key) => ipcRenderer.invoke('store:get', key),
+  storeSet: (key, value) => ipcRenderer.invoke('store:set', { key, value }),
+  storeRemove: (key) => ipcRenderer.invoke('store:remove', key),
+  storeSetMany: (entries) => ipcRenderer.invoke('store:setMany', entries),
+  storeFlushSync: (entries) => ipcRenderer.sendSync('store:flushSync', entries),
 };
+
+Object.freeze(api);
 
 contextBridge.exposeInMainWorld('electronAPI', api);
 try {

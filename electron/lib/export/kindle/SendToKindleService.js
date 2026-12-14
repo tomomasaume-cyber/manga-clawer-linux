@@ -18,13 +18,64 @@ const { MAX_UPLOAD_BYTES, extensionOf } = require('./kindleContentTypes');
 
 /** Ready files allowed on the hub tab (no convert). */
 const READY_FILE_EXTS = new Set(['pdf', 'epub']);
+const MAX_SEND_PARTS = 100;
+const MAX_TITLE_LENGTH = 256;
+const MAX_AUTHOR_LENGTH = 128;
 
 /** Amazon Personal Documents console (newest first). */
 const AMAZON_PDOCS_URL =
   'https://www.amazon.com/hz/mycd/digital-console/contentlist/pdocs/dateDsc/';
 
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+const DARWIN_SYSTEM_SYMLINK_PARENTS = new Set(['/var', '/tmp', '/etc']);
+
+function isSymlinkSync(targetPath) {
+  try {
+    return fs.lstatSync(targetPath).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+function hasUnsafeParentDir(targetPath) {
+  let cur = path.dirname(path.resolve(targetPath));
+  while (true) {
+    if (!((process.platform === 'darwin' || os.type() === 'Darwin') && DARWIN_SYSTEM_SYMLINK_PARENTS.has(cur))) {
+      try {
+        const st = fs.lstatSync(cur);
+        if (st.isSymbolicLink() || !st.isDirectory()) return true;
+      } catch (err) {
+        if (!err || err.code !== 'ENOENT') return true;
+      }
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return false;
+}
+
+function isSafePathString(p) {
+  return typeof p === 'string' && !CONTROL_CHAR_RE.test(p) && p.trim().length > 0;
+}
+
+function sanitizeMetaText(value, maxLen) {
+  if (value === undefined || value === null) return '';
+  return String(value)
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+}
+
 function makeTempDir(root) {
-  const base = root || path.join(os.tmpdir(), 'send-to-kindle');
+  if (root !== undefined && (!isSafePathString(root) || isSymlinkSync(root.trim()) || hasUnsafeParentDir(root.trim()))) {
+    throw new Error('Invalid tempRoot: symlink');
+  }
+  const base = root ? root.trim() : path.join(os.tmpdir(), 'send-to-kindle');
+  if (isSymlinkSync(base) || hasUnsafeParentDir(base)) {
+    throw new Error('Invalid tempRoot: symlink');
+  }
   const dir = path.join(base, `job-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`);
   fs.mkdirSync(dir, { recursive: true });
   return dir;
@@ -32,7 +83,8 @@ function makeTempDir(root) {
 
 function fileSizeBytes(filePath) {
   try {
-    return fs.statSync(filePath).size;
+    const st = fs.lstatSync(filePath);
+    return !st.isSymbolicLink() && st.isFile() ? st.size : 0;
   } catch {
     return 0;
   }
@@ -40,7 +92,9 @@ function fileSizeBytes(filePath) {
 
 function cleanupDir(dir) {
   try {
-    if (dir && fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true });
+    if (dir && !isSymlinkSync(dir) && !hasUnsafeParentDir(dir) && fs.existsSync(dir)) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   } catch {
     /* ignore */
   }
@@ -54,9 +108,10 @@ function cleanupDir(dir) {
  * @param {object} [deps.electron]
  */
 function createSendToKindleService(deps = {}) {
-  const auth = deps.auth || new KindleAuthSession(deps.electron);
-  const uploadClient = deps.uploadClient || createUploadClient({ auth, electron: deps.electron });
-  const prepare = deps.prepareKindleFiles || defaultPrepare;
+  const safeDeps = deps && typeof deps === 'object' ? deps : {};
+  const auth = safeDeps.auth || new KindleAuthSession(safeDeps.electron);
+  const uploadClient = safeDeps.uploadClient || createUploadClient({ auth, electron: safeDeps.electron });
+  const prepare = safeDeps.prepareKindleFiles || defaultPrepare;
 
   function isLoggedIn() {
     return auth.isLoggedIn();
@@ -87,6 +142,9 @@ function createSendToKindleService(deps = {}) {
    * @returns {Promise<object>}
    */
   async function send(params) {
+    if (!params || typeof params !== 'object') {
+      return { ok: false, error: 'Tham số không hợp lệ.', amazonLibraryUrl: AMAZON_PDOCS_URL };
+    }
     const onProgress = typeof params.onProgress === 'function' ? params.onProgress : () => {};
     const deleteLocalAfterUpload = params.deleteLocalAfterUpload !== false;
 
@@ -94,7 +152,16 @@ function createSendToKindleService(deps = {}) {
       return { ok: false, needLogin: true };
     }
 
-    const tempDir = makeTempDir(deps.tempRoot);
+    let tempDir;
+    try {
+      tempDir = makeTempDir(safeDeps.tempRoot);
+    } catch (e) {
+      return {
+        ok: false,
+        error: String(e?.message || e),
+        amazonLibraryUrl: AMAZON_PDOCS_URL,
+      };
+    }
     /** When true, leave prepared files on disk for the user. */
     let keepLocal = false;
 
@@ -121,23 +188,43 @@ function createSendToKindleService(deps = {}) {
           },
         },
         {
-          exportChaptersToPdf: deps.exportChaptersToPdf,
-          exportChaptersToEpub: deps.exportChaptersToEpub,
+          exportChaptersToPdf: safeDeps.exportChaptersToPdf,
+          exportChaptersToEpub: safeDeps.exportChaptersToEpub,
         }
       );
 
-      if (!prep.ok) {
-        return { ok: false, error: prep.error, amazonLibraryUrl: AMAZON_PDOCS_URL };
+      if (!prep || !prep.ok) {
+        return { ok: false, error: prep?.error || 'Chuẩn bị file thất bại.', amazonLibraryUrl: AMAZON_PDOCS_URL };
       }
 
-      const files = prep.files;
+      const files = Array.isArray(prep.files) ? prep.files : [];
+      if (files.length > MAX_SEND_PARTS) {
+        return {
+          ok: false,
+          error: `Vượt quá giới hạn tối đa ${MAX_SEND_PARTS} phần mỗi lần gửi Kindle.`,
+          amazonLibraryUrl: AMAZON_PDOCS_URL,
+        };
+      }
       const totalParts = files.length;
       const results = [];
+      const baseTitle = sanitizeMetaText(params.title || params.mangaTitle, MAX_TITLE_LENGTH);
+      const safeAuthor = sanitizeMetaText(params.author, MAX_AUTHOR_LENGTH) || undefined;
 
       for (let i = 0; i < files.length; i += 1) {
         const filePath = files[i];
-        const name = path.basename(filePath);
-        const sizeBytes = fileSizeBytes(filePath);
+        if (!isSafePathString(filePath) || isSymlinkSync(filePath.trim()) || hasUnsafeParentDir(filePath.trim())) {
+          results.push({
+            name: typeof filePath === 'string' && !CONTROL_CHAR_RE.test(filePath) ? path.basename(filePath.trim()) : '',
+            localPath: String(filePath || ''),
+            sizeBytes: 0,
+            ok: false,
+            error: 'Đường dẫn file không hợp lệ.',
+          });
+          continue;
+        }
+        const safeFilePath = filePath.trim();
+        const name = path.basename(safeFilePath);
+        const sizeBytes = fileSizeBytes(safeFilePath);
         const partIndex = i + 1;
         const emitUpload = (pct) =>
           onProgress({
@@ -150,14 +237,16 @@ function createSendToKindleService(deps = {}) {
           });
         emitUpload(0);
 
+        const partTitle =
+          totalParts > 1
+            ? sanitizeMetaText(`${baseTitle} (${partIndex}/${totalParts})`, MAX_TITLE_LENGTH)
+            : baseTitle;
+
         const runUpload = () =>
           uploadClient.uploadFile({
-            filePath,
-            title:
-              totalParts > 1
-                ? `${params.title || params.mangaTitle} (${partIndex}/${totalParts})`
-                : params.title || params.mangaTitle,
-            author: params.author,
+            filePath: safeFilePath,
+            title: partTitle,
+            author: safeAuthor,
             onProgress: emitUpload,
           });
 
@@ -231,19 +320,59 @@ function createSendToKindleService(deps = {}) {
    * @param {(p: object) => void} [params.onProgress]
    */
   async function sendFile(params) {
+    if (!params || typeof params !== 'object') {
+      return { ok: false, error: 'Tham số không hợp lệ.', amazonLibraryUrl: AMAZON_PDOCS_URL };
+    }
     const onProgress = typeof params.onProgress === 'function' ? params.onProgress : () => {};
-    const filePath = String(params.filePath || '').trim();
+    if (!isSafePathString(params.filePath)) {
+      return {
+        ok: false,
+        error: typeof params.filePath === 'string' && params.filePath.includes('\0')
+          ? 'Đường dẫn file không hợp lệ.'
+          : 'Thiếu đường dẫn file.',
+        amazonLibraryUrl: AMAZON_PDOCS_URL,
+      };
+    }
+    const filePath = params.filePath.trim();
+    if (hasUnsafeParentDir(filePath)) {
+      return {
+        ok: false,
+        error: 'Đường dẫn file không hợp lệ (symlink).',
+        amazonLibraryUrl: AMAZON_PDOCS_URL,
+      };
+    }
 
     if (!(await auth.isLoggedIn())) {
       return { ok: false, needLogin: true };
     }
-    if (!filePath) {
-      return { ok: false, error: 'Thiếu đường dẫn file.', amazonLibraryUrl: AMAZON_PDOCS_URL };
-    }
-    if (!fs.existsSync(filePath)) {
+    let st;
+    try {
+      st = fs.lstatSync(filePath);
+    } catch (err) {
+      if (err && err.code === 'ENOENT') {
+        return {
+          ok: false,
+          error: `Không tìm thấy file: ${path.basename(filePath)}`,
+          amazonLibraryUrl: AMAZON_PDOCS_URL,
+        };
+      }
       return {
         ok: false,
-        error: `Không tìm thấy file: ${path.basename(filePath)}`,
+        error: `Không đọc được file: ${path.basename(filePath)}`,
+        amazonLibraryUrl: AMAZON_PDOCS_URL,
+      };
+    }
+    if (st.isSymbolicLink() || !st.isFile()) {
+      return {
+        ok: false,
+        error: 'Đường dẫn không phải là tệp tin hợp lệ.',
+        amazonLibraryUrl: AMAZON_PDOCS_URL,
+      };
+    }
+    if (st.size <= 0) {
+      return {
+        ok: false,
+        error: 'File rỗng, không thể gửi lên Kindle.',
         amazonLibraryUrl: AMAZON_PDOCS_URL,
       };
     }
@@ -268,8 +397,10 @@ function createSendToKindleService(deps = {}) {
 
     const name = path.basename(filePath);
     const title =
-      String(params.title || '').trim() || name.replace(/\.[^.]+$/, '') || name;
-    const author = String(params.author || '').trim() || undefined;
+      sanitizeMetaText(params.title, MAX_TITLE_LENGTH) ||
+      sanitizeMetaText(name.replace(/\.[^.]+$/, ''), MAX_TITLE_LENGTH) ||
+      sanitizeMetaText(name, MAX_TITLE_LENGTH);
+    const author = sanitizeMetaText(params.author, MAX_AUTHOR_LENGTH) || undefined;
 
     const emitUpload = (pct) =>
       onProgress({
@@ -351,4 +482,6 @@ module.exports = {
   makeTempDir,
   cleanupDir,
   AMAZON_PDOCS_URL,
+  MAX_SEND_PARTS,
+  READY_FILE_EXTS,
 };

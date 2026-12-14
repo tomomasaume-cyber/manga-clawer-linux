@@ -243,5 +243,160 @@ describe('StudioSession', () => {
     expect(untranslated.length).toBe(2);
     expect(untranslated.map((p) => p.id)).toEqual(['p2', 'p3']);
   });
+
+  test('rejects path-traversal projectId across path helpers and project/session APIs without touching outside dirs', () => {
+    const outsideDir = path.join(StudioSession.getSessionDir(), 'outside-victim');
+    fs.mkdirSync(outsideDir, { recursive: true });
+    fs.writeFileSync(path.join(outsideDir, 'keep.txt'), 'safe', 'utf-8');
+
+    expect(() => StudioSession.getProjectDir('../outside-victim')).toThrow();
+    expect(() => StudioSession.getProjectDir('bad/nested')).toThrow();
+
+    expect(StudioSession.deleteProject({ projectId: '../outside-victim' }).success).toBe(false);
+    expect(fs.existsSync(path.join(outsideDir, 'keep.txt'))).toBe(true);
+
+    expect(StudioSession.switchProject({ projectId: '../outside-victim' }).success).toBe(false);
+    expect(StudioSession.renameProject({ projectId: '../outside-victim', name: 'X' }).success).toBe(false);
+    expect(StudioSession.saveSession({ pages: [] }, '../outside-victim').success).toBe(false);
+    expect(StudioSession.loadSession('../outside-victim').success).toBe(false);
+    expect(StudioSession.clearSession('../outside-victim').success).toBe(false);
+    expect(StudioSession.hasSession('../outside-victim')).toEqual({ hasSession: false });
+
+    fs.rmSync(outsideDir, { recursive: true, force: true });
+  });
+
+  test('guards against malformed or path-traversal blob:// hashes in loadSession and deletePageBlobs', () => {
+    const outsideBin = path.join(StudioSession.getProjectsDir(), 'secret.bin');
+    fs.mkdirSync(path.dirname(outsideBin), { recursive: true });
+    fs.writeFileSync(outsideBin, Buffer.from('do-not-read-or-delete'));
+
+    const sessionPath = StudioSession.getSessionFilePath();
+    fs.mkdirSync(path.dirname(sessionPath), { recursive: true });
+    fs.writeFileSync(
+      sessionPath,
+      JSON.stringify({
+        id: 'default',
+        activePageIndex: 0,
+        pages: [{ id: 'p1', cleanDataUrl: 'blob://../../secret' }],
+      }),
+      'utf-8'
+    );
+
+    const loaded = StudioSession.loadSession();
+    expect(loaded.success).toBe(true);
+    expect(loaded.pages[0].cleanDataUrl).toBeNull();
+
+    StudioSession.deletePageBlobs({ id: 'p1', cleanDataUrl: 'blob://../../secret' }, []);
+    expect(fs.existsSync(outsideBin)).toBe(true);
+
+    fs.rmSync(outsideBin, { force: true });
+  });
+
+  test('saveSession overrides stale caller id/savedAt and avoids truncating oversized coverThumb base64', () => {
+    const smallThumb = `data:image/png;base64,${Buffer.from('ok').toString('base64')}`;
+    const oversizedDataUrl = `data:image/png;base64,${'A'.repeat(6000)}`;
+
+    const saveLarge = StudioSession.saveSession({
+      id: 'stale-caller-id',
+      savedAt: '2000-01-01T00:00:00.000Z',
+      pages: [{ id: 'p1', dataUrl: oversizedDataUrl }],
+    });
+    expect(saveLarge.success).toBe(true);
+
+    const rawSession = JSON.parse(fs.readFileSync(StudioSession.getSessionFilePath(), 'utf-8'));
+    expect(rawSession.id).toBe(saveLarge.projectId);
+    expect(rawSession.savedAt).not.toBe('2000-01-01T00:00:00.000Z');
+
+    const projMetaLarge = StudioSession.listProjects().projects.find((p) => p.id === saveLarge.projectId);
+    expect(projMetaLarge.coverThumb).toBeNull();
+
+    StudioSession.saveSession({
+      pages: [{ id: 'p1', dataUrl: smallThumb }],
+    });
+    const projMetaSmall = StudioSession.listProjects().projects.find((p) => p.id === saveLarge.projectId);
+    expect(projMetaSmall.coverThumb).toBe(smallThumb);
+  });
+
+  test('checkpointPage and checkpointPageStep match accurately without undefined===undefined and recreate missing blobs dir', () => {
+    const base64Clean = Buffer.from('cleaned-page-1').toString('base64');
+    const cleanDataUrl = `data:image/png;base64,${base64Clean}`;
+
+    StudioSession.saveSession({
+      pages: [
+        { id: 'p0', index: 0, filename: '00.png' },
+        { id: 'p1', index: 1, filename: '01.png', imagePath: '/manga/01.png' },
+      ],
+    });
+
+    // Remove blobs directory before checkpointing to verify self-healing mkdir
+    const blobsDir = StudioSession.getBlobsDir();
+    if (fs.existsSync(blobsDir)) fs.rmSync(blobsDir, { recursive: true, force: true });
+
+    // Empty imagePath with index: 1 must update page index 1, NOT page index 0!
+    const cpRes = StudioSession.checkpointPage(undefined, '', {
+      index: 1,
+      cleanDataUrl,
+      translations: [{ sourceText: 'こんにちは', text: 'Xin chào', bbox: [10, 20, 100, 40] }],
+    });
+    expect(cpRes.success).toBe(true);
+
+    const afterCp = StudioSession.loadSession();
+    expect(afterCp.pages[0].translations).toBeUndefined();
+    expect(afterCp.pages[1].cleanDataUrl).toBe(cleanDataUrl);
+    expect(afterCp.pages[1].layers[0].text).toBe('Xin chào');
+
+    // Now exercise checkpointPageStep sequentially on page 0 by index
+    expect(
+      StudioSession.checkpointPageStep(undefined, '', {
+        step: 'detect',
+        pageIndex: 0,
+        detections: [{ bbox: [5, 5, 50, 30], hasBubble: true }],
+      }).success
+    ).toBe(true);
+
+    expect(
+      StudioSession.checkpointPageStep(undefined, '', {
+        step: 'ocr',
+        pageIndex: 0,
+        ocrResults: [{ text: 'おはよう' }],
+      }).success
+    ).toBe(true);
+
+    const stepTransRes = StudioSession.checkpointPageStep(undefined, '', {
+      step: 'translate',
+      pageIndex: 0,
+      translations: [{ sourceText: 'おはよう', translatedText: 'Chào buổi sáng', isTranslated: true }],
+      cleanDataUrl,
+    });
+    expect(stepTransRes.success).toBe(true);
+
+    const afterSteps = StudioSession.loadSession();
+    expect(afterSteps.pages[0].layers[0]).toMatchObject({
+      sourceText: 'おはよう',
+      text: 'Chào buổi sáng',
+      isTranslated: true,
+    });
+    expect(afterSteps.pages[0].cleanDataUrl).toBe(cleanDataUrl);
+  });
+
+  test('clearSession preserves existing project name and createdAt metadata', () => {
+    const created = StudioSession.createProject({ name: 'Preserved Title' });
+    expect(created.success).toBe(true);
+
+    StudioSession.saveSession({
+      pages: [{ id: 'p1', filename: '01.png' }],
+    });
+
+    const beforeRaw = JSON.parse(fs.readFileSync(StudioSession.getSessionFilePath(), 'utf-8'));
+    expect(beforeRaw.createdAt).toBeTruthy();
+
+    const cleared = StudioSession.clearSession();
+    expect(cleared.success).toBe(true);
+
+    const afterRaw = JSON.parse(fs.readFileSync(StudioSession.getSessionFilePath(), 'utf-8'));
+    expect(afterRaw.pages).toEqual([]);
+    expect(afterRaw.name).toBe('Preserved Title');
+    expect(afterRaw.createdAt).toBe(beforeRaw.createdAt);
+  });
 });
 

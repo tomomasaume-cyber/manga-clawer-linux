@@ -1,3 +1,5 @@
+'use strict';
+
 /**
  * DeepLProvider — DeepL API cho translation.
  *
@@ -8,6 +10,10 @@ const { BaseProvider } = require('./index');
 
 const DEEPL_FREE_API = 'https://api-free.deepl.com/v2';
 const DEEPL_PRO_API = 'https://api.deepl.com/v2';
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const MAX_KEY_LEN = 512;
+const MAX_RESPONSE_BYTES = 10 * 1024 * 1024;
+const MAX_BODY_BYTES = 10 * 1024 * 1024;
 
 /** Map ngôn ngữ sang mã DeepL. */
 const DEEPL_LANG_MAP = {
@@ -29,11 +35,26 @@ class DeepLProvider extends BaseProvider {
 
   _parseKeys() {
     const raw = this.config.apiKey || this.config.apiKeys || '';
+    if (Array.isArray(raw)) {
+      return raw
+        .filter((k) => typeof k === 'string' && !CONTROL_CHAR_RE.test(k))
+        .map((k) => k.trim())
+        .filter((k) => Boolean(k) && k.length <= MAX_KEY_LEN);
+    }
     if (typeof raw !== 'string') return [];
     return raw
       .split(/[\r\n,;]+/)
       .map((k) => k.trim())
-      .filter(Boolean);
+      .filter((k) => Boolean(k) && !CONTROL_CHAR_RE.test(k) && k.length <= MAX_KEY_LEN);
+  }
+
+  _redactSecrets(text, activeKey = '') {
+    let out = String(text || '').replace(/(DeepL-Auth-Key\s+)\S+/gi, '$1[REDACTED]');
+    const secrets = [activeKey, ...this._parseKeys()].filter(Boolean);
+    for (const s of secrets) {
+      out = out.split(s).join('[REDACTED]');
+    }
+    return out;
   }
 
   _getApiKey() {
@@ -49,6 +70,7 @@ class DeepLProvider extends BaseProvider {
   }
 
   async translate(regions, sourceLang, targetLang, _customPrompt) {
+    if (!Array.isArray(regions) || regions.length === 0) return [];
     const keys = this._parseKeys();
     if (keys.length === 0) {
       throw new Error('DeepL API key chưa được cấu hình. Vui lòng nhập API Key trong Cài đặt.');
@@ -58,7 +80,7 @@ class DeepLProvider extends BaseProvider {
     const tgtLang = DEEPL_LANG_MAP[targetLang];
     if (!tgtLang) throw new Error(`DeepL không hỗ trợ ngôn ngữ đích: ${targetLang}`);
 
-    const texts = regions.map((r) => r.text);
+    const texts = regions.map((r) => String(r?.text ?? ''));
     let lastError = null;
 
     const postData = {
@@ -68,7 +90,8 @@ class DeepLProvider extends BaseProvider {
     if (srcLang) postData.source_lang = srcLang;
 
     // Thử luân phiên các keys nếu có nhiều keys
-    for (let attempt = 0; attempt < keys.length; attempt++) {
+    const attemptLimit = Math.min(keys.length, 10);
+    for (let attempt = 0; attempt < attemptLimit; attempt++) {
       const activeKey = keys[(this._activeKeyIdx + attempt) % keys.length];
       const baseUrl = this._getBaseUrl(activeKey);
 
@@ -79,20 +102,23 @@ class DeepLProvider extends BaseProvider {
             'Content-Type': 'application/json',
           },
           timeout: 35_000,
+          maxRedirects: 0,
+          maxContentLength: MAX_RESPONSE_BYTES,
+          maxBodyLength: MAX_BODY_BYTES,
         });
 
         this._activeKeyIdx = (this._activeKeyIdx + attempt) % keys.length;
         const translations = response.data?.translations || [];
 
         return regions.map((r, i) => ({
-          index: r.index,
-          translatedText: translations[i]?.text || r.text,
+          index: r?.index,
+          translatedText: translations[i]?.text || r?.text || '',
         }));
       } catch (err) {
         const status = err.response?.status;
         const isQuota = status === 456 || status === 429;
         
-        let msg = err.message;
+        let msg = this._redactSecrets(err.message, activeKey);
         if (status === 456) {
           msg = 'DeepL Quota Exceeded (456): Đã hết hạn mức ký tự tháng (500.000 ký tự với gói Free).';
         } else if (status === 429) {
@@ -107,7 +133,7 @@ class DeepLProvider extends BaseProvider {
         lastError = formattedErr;
 
         // Nếu còn key khác trong pool và gặp lỗi quota/auth, thử key tiếp theo
-        if (keys.length > 1 && attempt < keys.length - 1) {
+        if (keys.length > 1 && attempt < attemptLimit - 1) {
           continue;
         }
         throw formattedErr;
@@ -128,10 +154,13 @@ class DeepLProvider extends BaseProvider {
       const res = await axios.get(`${baseUrl}/usage`, {
         headers: { 'Authorization': `DeepL-Auth-Key ${activeKey}` },
         timeout: 10_000,
+        maxRedirects: 0,
+        maxContentLength: MAX_RESPONSE_BYTES,
+        maxBodyLength: MAX_BODY_BYTES,
       });
       const data = res.data;
       let info = 'Kết nối DeepL thành công';
-      if (typeof data?.character_count === 'number' && typeof data?.character_limit === 'number') {
+      if (typeof data?.character_count === 'number' && typeof data?.character_limit === 'number' && data.character_limit > 0) {
         const percent = Math.round((data.character_count / data.character_limit) * 100);
         info += ` (Đã dùng ${data.character_count.toLocaleString()}/${data.character_limit.toLocaleString()} ký tự - ${percent}%)`;
       }
@@ -141,7 +170,7 @@ class DeepLProvider extends BaseProvider {
       if (status === 403) return { success: false, error: 'API key không hợp lệ hoặc sai loại (Free key cần có đuôi :fx)' };
       if (status === 456) return { success: false, error: 'DeepL Quota Exceeded (456): Đã dùng hết hạn mức ký tự tháng' };
       const { formatProviderError } = require('./index');
-      return { success: false, error: formatProviderError(err) };
+      return { success: false, error: this._redactSecrets(formatProviderError(err), activeKey) };
     }
   }
 }

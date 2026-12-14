@@ -1,9 +1,28 @@
+'use strict';
+
 const fs = require('fs');
 const path = require('path');
 const fg = require('fast-glob');
 const yauzl = require('yauzl');
 const { SUPPORTED_EXTENSIONS } = require('./formatDetector');
 const { IMAGE_EXT } = require('../library/listChapterImageFiles');
+
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+const MAX_ARCHIVE_SCAN_BYTES = 2 * 1024 * 1024 * 1024;
+const MAX_SCAN_ENTRIES = 10_000;
+const MAX_ARCHIVE_RESULTS = 10_000;
+
+function isSafeRegularArchiveFile(filePath) {
+  if (typeof filePath !== 'string' || CONTROL_CHAR_RE.test(filePath)) return false;
+  const trimmed = filePath.trim();
+  if (!trimmed) return false;
+  try {
+    const st = fs.lstatSync(trimmed);
+    return !st.isSymbolicLink() && st.isFile() && st.size > 0 && st.size <= MAX_ARCHIVE_SCAN_BYTES;
+  } catch {
+    return false;
+  }
+}
 
 /** @type {Record<string, 'CBZ'|'ZIP'|'CBR'|'PDF'|'EPUB'|'MOBI'>} */
 const EXT_TO_BADGE = {
@@ -38,6 +57,13 @@ function pathHasJunkSegment(segments) {
  * @returns {Promise<boolean>}
  */
 function isZipComicArchive(zipPath, timeoutMs = 3000) {
+  if (!isSafeRegularArchiveFile(zipPath)) {
+    return Promise.resolve(false);
+  }
+  const safePath = zipPath.trim();
+  const rawTimeout = Number(timeoutMs);
+  const clampedTimeout = Number.isFinite(rawTimeout) ? Math.min(30_000, Math.max(200, rawTimeout)) : 3000;
+
   return new Promise((resolve) => {
     let settled = false;
     const finish = (val, zipfile) => {
@@ -53,14 +79,21 @@ function isZipComicArchive(zipPath, timeoutMs = 3000) {
       resolve(val);
     };
 
-    const timer = setTimeout(() => finish(false), timeoutMs);
+    const timer = setTimeout(() => finish(false), clampedTimeout);
+    timer.unref?.();
 
-    yauzl.open(zipPath, { lazyEntries: true, autoClose: true }, (err, zipfile) => {
+    yauzl.open(safePath, { lazyEntries: true, autoClose: true }, (err, zipfile) => {
       if (err || !zipfile) {
         clearTimeout(timer);
         return finish(false);
       }
+      let scannedEntries = 0;
       zipfile.on('entry', (entry) => {
+        scannedEntries += 1;
+        if (scannedEntries > MAX_SCAN_ENTRIES) {
+          clearTimeout(timer);
+          return finish(false, zipfile);
+        }
         const rawName = String(entry.fileName || '');
         if (!rawName.endsWith('/')) {
           const segments = rawName.split(/[/\\]/).filter(Boolean);
@@ -94,24 +127,31 @@ function isZipComicArchive(zipPath, timeoutMs = 3000) {
  * @returns {Promise<boolean>}
  */
 async function isRarComicArchive(rarPath) {
+  if (!isSafeRegularArchiveFile(rarPath)) {
+    return false;
+  }
+  const safePath = rarPath.trim();
   try {
     const { createExtractorFromFile } = require('node-unrar-js');
     const os = require('os');
     const extractor = await createExtractorFromFile({
-      filepath: rarPath,
+      filepath: safePath,
       targetPath: os.tmpdir(),
     });
     const list = extractor.getFileList();
-    const fileHeaders = [...list.fileHeaders];
-    return fileHeaders.some((fh) => {
-      if (fh.flags && fh.flags.directory) return false;
+    let scannedEntries = 0;
+    for (const fh of list.fileHeaders) {
+      scannedEntries += 1;
+      if (scannedEntries > MAX_SCAN_ENTRIES) break;
+      if (fh.flags && fh.flags.directory) continue;
       const rawName = String(fh.name || '');
       const segments = rawName.split(/[/\\]/).filter(Boolean);
-      if (segments.length === 0 || pathHasJunkSegment(segments)) return false;
+      if (segments.length === 0 || pathHasJunkSegment(segments)) continue;
       const basename = segments[segments.length - 1];
       const ext = path.extname(basename).toLowerCase();
-      return EXTENDED_IMAGE_EXT.has(ext);
-    });
+      if (EXTENDED_IMAGE_EXT.has(ext)) return true;
+    }
+    return false;
   } catch {
     return false;
   }
@@ -125,17 +165,24 @@ async function isRarComicArchive(rarPath) {
  * @returns {Promise<{ ok: boolean, error?: string, files: Array<{ absolutePath: string, name: string, format: 'CBZ'|'ZIP'|'CBR'|'PDF'|'EPUB'|'MOBI' }> }>}
  */
 async function listArchivesInDirectory(dir) {
-  const root = path.resolve(String(dir || '').trim());
-  if (!fs.existsSync(root)) {
-    return { ok: false, error: 'Không tìm thấy thư mục.', files: [] };
+  if (typeof dir !== 'string' || CONTROL_CHAR_RE.test(dir)) {
+    return { ok: false, error: 'Đường dẫn thư mục không hợp lệ.', files: [] };
   }
+  const trimmed = dir.trim();
+  if (!trimmed) {
+    return { ok: false, error: 'Thiếu đường dẫn thư mục.', files: [] };
+  }
+  const root = path.resolve(trimmed);
   let st;
   try {
-    st = fs.statSync(root);
+    st = fs.lstatSync(root);
   } catch (e) {
+    if (e && e.code === 'ENOENT') {
+      return { ok: false, error: 'Không tìm thấy thư mục.', files: [] };
+    }
     return { ok: false, error: String(e?.message || e), files: [] };
   }
-  if (!st.isDirectory()) {
+  if (st.isSymbolicLink() || !st.isDirectory()) {
     return { ok: false, error: 'Không phải thư mục.', files: [] };
   }
 
@@ -148,37 +195,73 @@ async function listArchivesInDirectory(dir) {
     absolute: true,
     onlyFiles: true,
     caseSensitiveMatch: false,
+    followSymbolicLinks: false,
+    deep: 12,
   });
 
+  const resolvedRoot = path.resolve(root);
+  const hasUnsafeParentWithinRoot = (targetPath) => {
+    let cur = path.dirname(path.resolve(targetPath));
+    while (cur !== resolvedRoot) {
+      try {
+        const pst = fs.lstatSync(cur);
+        if (pst.isSymbolicLink() || !pst.isDirectory()) return true;
+      } catch {
+        return true;
+      }
+      const parent = path.dirname(cur);
+      if (parent === cur) return true;
+      cur = parent;
+    }
+    return false;
+  };
   const seen = new Set();
   const candidates = [];
   for (const raw of entries) {
+    if (candidates.length >= MAX_ARCHIVE_RESULTS) break;
     const absolutePath = path.resolve(raw);
     const ext = path.extname(absolutePath).toLowerCase();
     const badge = EXT_TO_BADGE[ext];
     if (!badge) continue;
     if (seen.has(absolutePath)) continue;
+    if (hasUnsafeParentWithinRoot(absolutePath)) continue;
+    try {
+      const est = fs.lstatSync(absolutePath);
+      if (est.isSymbolicLink() || !est.isFile()) continue;
+    } catch {
+      continue;
+    }
     seen.add(absolutePath);
     candidates.push({ absolutePath, ext, badge });
   }
 
-  // Xác minh nội dung cho file ZIP và RAR
-  const verified = await Promise.all(
-    candidates.map(async (item) => {
+  // Xác minh nội dung cho file ZIP và RAR (giới hạn concurrency)
+  const VERIFY_CONCURRENCY = 6;
+  const verified = new Array(candidates.length).fill(null);
+  let cursor = 0;
+  async function verifyWorker() {
+    while (cursor < candidates.length) {
+      const idx = cursor;
+      cursor += 1;
+      const item = candidates[idx];
       if (item.ext === '.zip') {
         const isComic = await isZipComicArchive(item.absolutePath);
-        if (!isComic) return null;
+        if (!isComic) continue;
       } else if (item.ext === '.rar') {
         const isComic = await isRarComicArchive(item.absolutePath);
-        if (!isComic) return null;
+        if (!isComic) continue;
       }
-      return {
+      verified[idx] = {
         absolutePath: item.absolutePath,
         name: path.basename(item.absolutePath),
         format: item.badge,
       };
-    })
-  );
+    }
+  }
+  const workerCount = Math.min(VERIFY_CONCURRENCY, candidates.length);
+  if (workerCount > 0) {
+    await Promise.all(Array.from({ length: workerCount }, () => verifyWorker()));
+  }
 
   const files = verified.filter(Boolean);
 
@@ -193,5 +276,8 @@ module.exports = {
   listArchivesInDirectory,
   isZipComicArchive,
   isRarComicArchive,
+  MAX_ARCHIVE_SCAN_BYTES,
+  MAX_SCAN_ENTRIES,
+  MAX_ARCHIVE_RESULTS,
 };
 

@@ -26,6 +26,11 @@ class VietMessengerService extends HtmlConnectorService {
    * Thay vì chỉ parse trang đầu tiên.
    */
   async load(url, options = {}) {
+    const trimmed = String(url || '').trim();
+    if (!trimmed) {
+      return { ok: false, error: 'URL trống.' };
+    }
+
     let userCookie = this._effectiveUserCookie();
     if (!userCookie || !userCookie.includes('SESSION=')) {
       userCookie = await this._autoLogin();
@@ -35,12 +40,12 @@ class VietMessengerService extends HtmlConnectorService {
     }
 
     // Nếu tải trực tiếp 1 truyện cụ thể
-    if (url.includes('?title=')) {
-       let result = await super.load(url, options);
+    if (trimmed.includes('?title=')) {
+       let result = await super.load(trimmed, options);
        if (result.ok) {
            // Nếu parseMangaPage không tìm thấy chapter vì HTML của trang đọc không có link
            if (!result.chapters || result.chapters.length === 0) {
-               result.chapters = [{ url: url, title: 'Toàn tập' }];
+               result.chapters = [{ url: trimmed, title: 'Toàn tập' }];
            }
        }
        return result;
@@ -49,7 +54,7 @@ class VietMessengerService extends HtmlConnectorService {
     const { fetchHtml } = require('../../../download/connector/htmlConnectorUtils');
     const cheerio = require('cheerio');
     
-    let currentUrl = url;
+    let currentUrl = trimmed;
     if (!currentUrl.includes('?page=')) {
       currentUrl = 'https://vietmessenger.com/comics/?page=1';
     }
@@ -212,8 +217,10 @@ class VietMessengerService extends HtmlConnectorService {
    */
   getImageHeaders(referer) {
     const headers = super.getImageHeaders(referer);
+    const cookie = this._effectiveUserCookie();
     return {
       ...headers,
+      ...(cookie ? { Cookie: cookie } : {}),
       'User-Agent':
         'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
     };
@@ -444,6 +451,8 @@ class VietMessengerService extends HtmlConnectorService {
 
   _effectiveUserCookie() {
     if (this._cachedAutoCookie) return this._cachedAutoCookie;
+    const managedCookie = super._effectiveUserCookie();
+    if (managedCookie) return managedCookie;
     const siteConfig = global.configManager?.getSiteConfig?.(this.config.siteId);
     return siteConfig?.cookie || '';
   }

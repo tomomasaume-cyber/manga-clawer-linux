@@ -15,9 +15,137 @@
  * @module connectorDownloadUtils
  */
 
+const crypto = require('crypto');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { resolveCoverPath } = require('./connectorPathUtils');
+const { globalBandwidthLimiter } = require('../bandwidthLimiter');
+
+const MAX_COVER_BYTES = 25 * 1024 * 1024;
+const MAX_IMAGE_BYTES = 50 * 1024 * 1024;
+const DEFAULT_FETCH_TIMEOUT_MS = 30_000;
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+
+function isSymlinkSync(targetPath) {
+  try {
+    return fs.lstatSync(targetPath).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+const DARWIN_SYSTEM_SYMLINK_PARENTS = new Set(['/var', '/tmp', '/etc']);
+
+function hasUnsafeParentDir(targetPath) {
+  let cur = path.dirname(path.resolve(targetPath));
+  while (true) {
+    if (!((process.platform === 'darwin' || os.type() === 'Darwin') && DARWIN_SYSTEM_SYMLINK_PARENTS.has(cur))) {
+      try {
+        const st = fs.lstatSync(cur);
+        if (st.isSymbolicLink() || !st.isDirectory()) return true;
+      } catch (err) {
+        if (!err || err.code !== 'ENOENT') return true;
+      }
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return false;
+}
+
+function ensureSafeDirSync(dirPath, errMsg = 'Refusing symlink or non-directory download folder') {
+  if (hasUnsafeParentDir(dirPath)) {
+    throw new Error(errMsg);
+  }
+  let st = null;
+  try {
+    st = fs.lstatSync(dirPath);
+  } catch (err) {
+    if (!err || err.code !== 'ENOENT') throw err;
+  }
+  if (st) {
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(errMsg);
+    }
+    return;
+  }
+  fs.mkdirSync(dirPath, { recursive: true });
+  const created = fs.lstatSync(dirPath);
+  if (hasUnsafeParentDir(dirPath) || created.isSymbolicLink() || !created.isDirectory()) {
+    throw new Error(errMsg);
+  }
+}
+
+function isValidHttpUrl(rawUrl) {
+  try {
+    const parsed = new URL(String(rawUrl || '').trim());
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && Boolean(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+function writeFileAtomic(filePath, buf) {
+  if (typeof filePath !== 'string' || CONTROL_CHAR_RE.test(filePath) || !filePath.trim()) {
+    throw new Error('Invalid output file path');
+  }
+  const cleanPath = filePath.trim();
+  if (hasUnsafeParentDir(cleanPath) || isSymlinkSync(cleanPath)) {
+    throw new Error('Refusing to overwrite symlink target');
+  }
+  const dir = path.dirname(cleanPath);
+  ensureSafeDirSync(dir);
+  const tmpPath = `${cleanPath}.part-${process.pid}-${Date.now()}-${crypto.randomBytes(6).toString('hex')}`;
+  let tmpCreated = false;
+  try {
+    fs.writeFileSync(tmpPath, buf, { flag: 'wx', mode: 0o600 });
+    tmpCreated = true;
+    if (hasUnsafeParentDir(cleanPath) || isSymlinkSync(cleanPath)) {
+      throw new Error('Refusing to overwrite symlink target');
+    }
+    fs.renameSync(tmpPath, cleanPath);
+    tmpCreated = false;
+  } catch (err) {
+    if (tmpCreated && !isSymlinkSync(tmpPath)) {
+      try {
+        fs.rmSync(tmpPath, { force: true });
+      } catch {}
+    }
+    throw err;
+  }
+}
+
+function createTimeoutSignal(externalSignal, timeoutMs = DEFAULT_FETCH_TIMEOUT_MS) {
+  const controller = new AbortController();
+  let timer = null;
+  let onExternalAbort = null;
+
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else if (typeof externalSignal.addEventListener === 'function') {
+      onExternalAbort = () => controller.abort();
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+
+  timer = setTimeout(() => controller.abort(), timeoutMs);
+  timer.unref?.();
+
+  const cleanup = () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    if (externalSignal && onExternalAbort && typeof externalSignal.removeEventListener === 'function') {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
+  };
+
+  return { signal: controller.signal, cleanup };
+}
 
 /**
  * Download cover image if it doesn't already exist.
@@ -79,36 +207,58 @@ const { resolveCoverPath } = require('./connectorPathUtils');
  * // Logs: "[warn] Cover URL không hợp lệ."
  */
 async function downloadCoverIfNeeded(coverUrl, mangaDir, referer, userAgent, log) {
-  if (!coverUrl || !String(coverUrl).trim()) return;
+  const safeLog = typeof log === 'function' ? log : () => {};
+  if (!coverUrl || !String(coverUrl).trim() || typeof mangaDir !== 'string' || CONTROL_CHAR_RE.test(mangaDir) || !mangaDir.trim()) return;
+  const cleanMangaDir = mangaDir.trim();
 
   let url = String(coverUrl).trim();
   if (!/^https?:\/\//i.test(url)) {
     try {
       url = new URL(url, referer).href;
     } catch {
-      log('Cover URL không hợp lệ.', 'warn');
+      safeLog('Cover URL không hợp lệ.', 'warn');
       return;
     }
   }
 
-  fs.mkdirSync(mangaDir, { recursive: true });
-  const coverPath = resolveCoverPath(mangaDir, url);
+  if (!isValidHttpUrl(url)) {
+    safeLog('Cover URL không hợp lệ.', 'warn');
+    return;
+  }
+
+  try {
+    ensureSafeDirSync(cleanMangaDir);
+  } catch (dirErr) {
+    safeLog(`Lỗi thư mục lưu cover: ${dirErr.message}`, 'warn');
+    return;
+  }
+  const coverPath = resolveCoverPath(cleanMangaDir, url);
 
   if (fs.existsSync(coverPath) && fs.statSync(coverPath).size > 0) return;
 
+  const { signal, cleanup } = createTimeoutSignal(null, DEFAULT_FETCH_TIMEOUT_MS);
   try {
     const res = await fetch(url, {
       headers: { Referer: referer, 'User-Agent': userAgent },
+      signal,
     });
     if (!res.ok) return;
 
-    const buf = Buffer.from(await res.arrayBuffer());
-    if (!buf.length) return;
+    const declaredLength = Number(res.headers?.get?.('content-length') || 0);
+    if (Number.isFinite(declaredLength) && declaredLength > MAX_COVER_BYTES) {
+      safeLog('Cover vượt quá dung lượng cho phép.', 'warn');
+      return;
+    }
 
-    fs.writeFileSync(coverPath, buf);
-    log(`Đã lưu cover: ${path.basename(coverPath)}`, 'success');
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (!buf.length || buf.length > MAX_COVER_BYTES) return;
+
+    writeFileAtomic(coverPath, buf);
+    safeLog(`Đã lưu cover: ${path.basename(coverPath)}`, 'success');
   } catch (err) {
-    log(`Lỗi tải cover: ${err.message}`, 'warn');
+    safeLog(`Lỗi tải cover: ${err.message}`, 'warn');
+  } finally {
+    cleanup();
   }
 }
 
@@ -168,31 +318,54 @@ async function downloadCoverIfNeeded(coverUrl, mangaDir, referer, userAgent, log
  * // Returns: {ok: false, error: 'fetch failed'}
  */
 async function downloadImageToFile(imageUrl, filePath, headers, signal) {
+  if (!filePath || typeof filePath !== 'string' || CONTROL_CHAR_RE.test(filePath) || !filePath.trim()) {
+    return { ok: false, error: 'invalid filePath' };
+  }
+  const cleanFilePath = filePath.trim();
+
   try {
     if (typeof imageUrl === 'string' && imageUrl.startsWith('data:')) {
       const comma = imageUrl.indexOf(',');
-      if (comma === -1) return { ok: false, error: 'invalid data url' };
+      if (comma === -1 || !/^data:image\/[a-z0-9.+-]+;base64,/i.test(imageUrl)) {
+        return { ok: false, error: 'invalid data url' };
+      }
       const base64Data = imageUrl.slice(comma + 1);
       const buf = Buffer.from(base64Data, 'base64');
       if (!buf.length) return { ok: false, error: 'empty buffer' };
-      fs.mkdirSync(path.dirname(filePath), { recursive: true });
-      fs.writeFileSync(filePath, buf);
+      if (buf.length > MAX_IMAGE_BYTES) return { ok: false, error: 'image exceeds size limit' };
+      writeFileAtomic(cleanFilePath, buf);
       return { ok: true };
     }
 
-    const res = await fetch(imageUrl, {
-      headers,
-      redirect: 'follow',
-      ...(signal ? { signal } : {}),
-    });
-    if (!res.ok) return { ok: false, status: res.status };
+    if (!isValidHttpUrl(imageUrl)) {
+      return { ok: false, error: 'invalid image url' };
+    }
 
-    const buf = Buffer.from(await res.arrayBuffer());
-    if (!buf.length) return { ok: false };
+    const timeoutCtx = createTimeoutSignal(signal, DEFAULT_FETCH_TIMEOUT_MS);
+    try {
+      const res = await fetch(imageUrl, {
+        headers,
+        redirect: 'follow',
+        signal: timeoutCtx.signal,
+      });
+      if (!res.ok) return { ok: false, status: res.status };
 
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    fs.writeFileSync(filePath, buf);
-    return { ok: true };
+      const declaredLength = Number(res.headers?.get?.('content-length') || 0);
+      if (Number.isFinite(declaredLength) && declaredLength > MAX_IMAGE_BYTES) {
+        return { ok: false, error: 'image exceeds size limit' };
+      }
+
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (!buf.length) return { ok: false };
+      if (buf.length > MAX_IMAGE_BYTES) return { ok: false, error: 'image exceeds size limit' };
+
+      await globalBandwidthLimiter.consume(buf.length, signal);
+
+      writeFileAtomic(cleanFilePath, buf);
+      return { ok: true };
+    } finally {
+      timeoutCtx.cleanup();
+    }
   } catch (err) {
     return { ok: false, error: err.message };
   }
@@ -269,16 +442,24 @@ async function downloadImageToFile(imageUrl, filePath, headers, signal) {
  * );
  * // Returns: {ok: true, fileSize: 12345}
  */
-async function downloadImageWithRetry(imageUrl, filePath, headers, maxAttempts = 3) {
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    const result = await downloadImageToFile(imageUrl, filePath, headers);
+async function downloadImageWithRetry(imageUrl, filePath, headers, maxAttempts = 3, signal) {
+  const rawAttempts = Number(maxAttempts);
+  const attempts = Number.isFinite(rawAttempts) ? Math.min(10, Math.max(1, Math.floor(rawAttempts))) : 3;
+
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    if (signal?.aborted) return { ok: false, error: 'aborted' };
+
+    const result = await downloadImageToFile(imageUrl, filePath, headers, signal);
 
     if (result.ok && fs.existsSync(filePath) && fs.statSync(filePath).size > 0) {
       return { ok: true, fileSize: fs.statSync(filePath).size };
     }
 
-    if (attempt < maxAttempts) {
-      await new Promise((r) => setTimeout(r, 1000));
+    if (attempt < attempts && !signal?.aborted) {
+      await new Promise((r) => {
+        const retryTimer = setTimeout(r, 1000);
+        retryTimer.unref?.();
+      });
     }
   }
 

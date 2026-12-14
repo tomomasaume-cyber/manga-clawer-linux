@@ -53,6 +53,16 @@ const SANGCHANHTEAM_IMAGE_REFERER = 'https://sangchanhteam.com/';
 const TCBSCANMANGA_IMAGE_REFERER = 'https://tcbscanmanga.com/';
 const KINGDOMHOIQUAN_IMAGE_REFERER = 'https://kingdomhoiquan.com/';
 const WEBTOONS_IMAGE_REFERER = 'https://www.webtoons.com/';
+const MONFANVN_IMAGE_REFERER = 'https://monfanvn.blogspot.com/';
+const WEEBCENTRAL_IMAGE_REFERER = 'https://weebcentral.com/';
+const MANGAKATANA_IMAGE_REFERER = 'https://mangakatana.com/';
+const MGEKO_IMAGE_REFERER = 'https://www.mgeko.cc/';
+const HIVETOONS_IMAGE_REFERER = 'https://hivetoons.org/';
+const VORTEXSCANS_IMAGE_REFERER = 'https://vortexscans.org/';
+const DEMONICSCANS_IMAGE_REFERER = 'https://demonicscans.org/';
+const DYNASTYSCANS_IMAGE_REFERER = 'https://dynasty-scans.com/';
+const TONARINOYJ_IMAGE_REFERER = 'https://tonarinoyj.jp/';
+const SHONENJUMPPLUS_IMAGE_REFERER = 'https://shonenjumpplus.com/';
 
 function isTcbscanmangaImageCdnHost(hostname) {
   const h = String(hostname).toLowerCase();
@@ -65,6 +75,55 @@ function isTcbscanmangaImageCdnHost(hostname) {
     h.endsWith('.compsci88.com') ||
     h.includes('tcbscanmanga')
   );
+}
+
+function isMonfanvnImageCdnHost(hostname) {
+  const h = String(hostname).toLowerCase();
+  return (
+    h === 'pub-dfc75fe8c9fc451fb46b53169859bb2d.r2.dev' ||
+    h === 'monfanvn.blogspot.com' ||
+    h === 'www.monfanvn.blogspot.com'
+  );
+}
+
+function isMangakatanaImageCdnHost(hostname) {
+  const h = String(hostname).toLowerCase();
+  return h.includes('mangakatana');
+}
+
+function isMgekoImageCdnHost(hostname) {
+  const h = String(hostname).toLowerCase();
+  return h.includes('mgeko') || h.includes('imgsrv5.com');
+}
+
+function isHivetoonsImageCdnHost(hostname) {
+  const h = String(hostname).toLowerCase();
+  return h.includes('hivetoon');
+}
+
+function isVortexscansImageCdnHost(hostname) {
+  const h = String(hostname).toLowerCase();
+  return h.includes('vortexscans');
+}
+
+function isDemonicscansImageCdnHost(hostname) {
+  const h = String(hostname).toLowerCase();
+  return h.includes('demonicscans') || h.includes('mangafirst.org') || h.includes('readermc.org');
+}
+
+function isDynastyscansImageCdnHost(hostname) {
+  const h = String(hostname).toLowerCase();
+  return h.includes('dynasty-scans');
+}
+
+function isTonariNoYjImageCdnHost(hostname) {
+  const h = String(hostname).toLowerCase();
+  return h.includes('tonarinoyj');
+}
+
+function isShonenJumpPlusImageCdnHost(hostname) {
+  const h = String(hostname).toLowerCase();
+  return h.includes('shonenjumpplus');
 }
 
 function isSangchanhteamImageCdnHost(hostname) {
@@ -368,9 +427,27 @@ function isWebtoonsImageCdnHost(hostname) {
   );
 }
 
+const MAX_REFERER_URL_LENGTH = 4096;
+
+function sanitizeHttpReferer(raw) {
+  if (typeof raw !== 'string') return null;
+  const s = raw.trim();
+  if (!s || s.length > 1024 || /[\r\n\u0000-\u001f\u007f]/.test(s)) return null;
+  try {
+    const parsed = new URL(s);
+    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) {
+      return null;
+    }
+    return s;
+  } catch {
+    return null;
+  }
+}
+
 function getDynamicReferer(siteId, defaultReferer) {
   try {
-    return connectorDomainManager.getDomain(siteId, defaultReferer);
+    const resolved = connectorDomainManager.getDomain(siteId, defaultReferer);
+    return sanitizeHttpReferer(resolved) || defaultReferer;
   } catch {
     return defaultReferer;
   }
@@ -380,12 +457,21 @@ function getDynamicReferer(siteId, defaultReferer) {
  * Trả về Referer tương ứng connector nếu URL ảnh thuộc CDN của site đó; không khớp → null.
  */
 function getImageRefererForUrl(urlString) {
-  let hostname = '';
+  if (typeof urlString !== 'string') return null;
+  const trimmed = urlString.trim();
+  if (!trimmed || trimmed.length > MAX_REFERER_URL_LENGTH || /[\u0000-\u001f\u007f]/.test(trimmed)) {
+    return null;
+  }
+  let parsed;
   try {
-    hostname = new URL(String(urlString).trim()).hostname.toLowerCase();
+    parsed = new URL(trimmed);
   } catch {
     return null;
   }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return null;
+  }
+  const hostname = parsed.hostname.toLowerCase();
   if (!hostname) return null;
   if (isMutualheightsImageCdnHost(hostname)) return getDynamicReferer('mutualheights', TRUYENQQNO_IMAGE_REFERER);
   if (isTruyenQQNoImageCdnHost(hostname)) return getDynamicReferer('truyenqq', TRUYENQQNO_IMAGE_REFERER);
@@ -435,6 +521,15 @@ function getImageRefererForUrl(urlString) {
   if (isTcbscanmangaImageCdnHost(hostname)) return getDynamicReferer('tcbscanmanga', TCBSCANMANGA_IMAGE_REFERER);
   if (isKingdomHoiQuanImageCdnHost(hostname)) return getDynamicReferer('kingdomhoiquan', KINGDOMHOIQUAN_IMAGE_REFERER);
   if (isWebtoonsImageCdnHost(hostname)) return getDynamicReferer('webtoons', WEBTOONS_IMAGE_REFERER);
+  if (isMonfanvnImageCdnHost(hostname)) return getDynamicReferer('monfanvn', MONFANVN_IMAGE_REFERER);
+  if (isMangakatanaImageCdnHost(hostname)) return getDynamicReferer('mangakatana', MANGAKATANA_IMAGE_REFERER);
+  if (isMgekoImageCdnHost(hostname)) return getDynamicReferer('mgeko', MGEKO_IMAGE_REFERER);
+  if (isHivetoonsImageCdnHost(hostname)) return getDynamicReferer('hivetoons', HIVETOONS_IMAGE_REFERER);
+  if (isVortexscansImageCdnHost(hostname)) return getDynamicReferer('vortexscans', VORTEXSCANS_IMAGE_REFERER);
+  if (isDemonicscansImageCdnHost(hostname)) return getDynamicReferer('demonicscans', DEMONICSCANS_IMAGE_REFERER);
+  if (isDynastyscansImageCdnHost(hostname)) return getDynamicReferer('dynastyscans', DYNASTYSCANS_IMAGE_REFERER);
+  if (isTonariNoYjImageCdnHost(hostname)) return getDynamicReferer('tonarinoyj', TONARINOYJ_IMAGE_REFERER);
+  if (isShonenJumpPlusImageCdnHost(hostname)) return getDynamicReferer('shonenjumpplus', SHONENJUMPPLUS_IMAGE_REFERER);
   if (hostname === 'drive.google.com' || hostname === 'docs.google.com') {
     return GOOGLE_DRIVE_IMAGE_REFERER;
   }
@@ -541,5 +636,18 @@ module.exports = {
   isKingdomHoiQuanImageCdnHost,
   WEBTOONS_IMAGE_REFERER,
   isWebtoonsImageCdnHost,
+  MONFANVN_IMAGE_REFERER,
+  isMonfanvnImageCdnHost,
+  WEEBCENTRAL_IMAGE_REFERER,
+  MANGAKATANA_IMAGE_REFERER,
+  MGEKO_IMAGE_REFERER,
+  HIVETOONS_IMAGE_REFERER,
+  VORTEXSCANS_IMAGE_REFERER,
+  DEMONICSCANS_IMAGE_REFERER,
+  DYNASTYSCANS_IMAGE_REFERER,
+  TONARINOYJ_IMAGE_REFERER,
+  SHONENJUMPPLUS_IMAGE_REFERER,
   getImageRefererForUrl,
+  sanitizeHttpReferer,
+  MAX_REFERER_URL_LENGTH,
 };

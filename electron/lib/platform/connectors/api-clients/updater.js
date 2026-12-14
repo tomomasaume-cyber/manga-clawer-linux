@@ -1,9 +1,10 @@
 /**
  * Auto-updater: kiểm tra phiên bản qua GitHub Releases API, rồi tải file cài đặt.
  */
+'use strict';
 
+const crypto = require('crypto');
 const https = require('https');
-const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const { app, shell } = require('electron');
@@ -11,6 +12,121 @@ const { app, shell } = require('electron');
 const GITHUB_REPO = 'suutamebooktruyentranh2025-hub/manga-crawler-pc-releases';
 const GITHUB_LATEST_API = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`;
 const GITHUB_RELEASES_PAGE = `https://github.com/${GITHUB_REPO}/releases/latest`;
+const MAX_RELEASE_JSON_BYTES = 2 * 1024 * 1024;
+const MAX_INSTALLER_BYTES = 1024 * 1024 * 1024;
+const MAX_FILENAME_LENGTH = 200;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const WINDOWS_RESERVED_STEM_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+const ALLOWED_API_HOSTS = new Set(['api.github.com']);
+const ALLOWED_DOWNLOAD_HOSTS = new Set([
+  'github.com',
+  'api.github.com',
+  'objects.githubusercontent.com',
+  'objects-origin.githubusercontent.com',
+  'release-assets.githubusercontent.com',
+  'github-releases.githubusercontent.com',
+  'codeload.github.com',
+]);
+const ALLOWED_INSTALLER_EXT_RE = /\.(exe|dmg|appimage|deb)$/i;
+
+function isSymlinkOnDisk(targetPath) {
+  try {
+    return fs.lstatSync(targetPath).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+function getUpdateTempDir() {
+  return path.join(app.getPath('temp'), 'manga-crawler-update');
+}
+
+function isTrustedGitHubUrl(rawUrl, { allowCdn = false } = {}) {
+  if (typeof rawUrl !== 'string' || CONTROL_CHAR_RE.test(rawUrl)) return false;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password || parsed.port) return false;
+    const host = String(parsed.hostname || '').toLowerCase();
+    return allowCdn ? ALLOWED_DOWNLOAD_HOSTS.has(host) : ALLOWED_API_HOSTS.has(host);
+  } catch {
+    return false;
+  }
+}
+
+function resolveSafeUpdateFilePath(tempDir, filename) {
+  if (typeof filename !== 'string' || CONTROL_CHAR_RE.test(filename)) {
+    throw new Error('Tên tệp cập nhật không hợp lệ');
+  }
+  const name = filename.trim();
+  const stem = path.basename(name, path.extname(name));
+  if (
+    !name
+    || name.length > MAX_FILENAME_LENGTH
+    || name.includes('\0')
+    || name.includes('/')
+    || name.includes('\\')
+    || name === '.'
+    || name === '..'
+    || WINDOWS_RESERVED_STEM_RE.test(stem)
+    || !ALLOWED_INSTALLER_EXT_RE.test(name)
+  ) {
+    throw new Error('Tên tệp cập nhật không hợp lệ');
+  }
+  const rootAbs = path.resolve(String(tempDir || ''));
+  const destAbs = path.resolve(rootAbs, name);
+  const rel = path.relative(rootAbs, destAbs);
+  if (rel !== name) {
+    throw new Error('Tên tệp cập nhật không hợp lệ');
+  }
+  return destAbs;
+}
+
+function validateUpdateInstallerPath(filePath, tempDir = getUpdateTempDir(), platform = process.platform) {
+  if (typeof filePath !== 'string' || CONTROL_CHAR_RE.test(filePath)) {
+    throw new Error('Đường dẫn tệp cài đặt không hợp lệ');
+  }
+  const raw = filePath.trim();
+  if (!raw || raw.includes('\0')) {
+    throw new Error('Đường dẫn tệp cài đặt không hợp lệ');
+  }
+  const rootAbs = path.resolve(tempDir);
+  const targetAbs = path.resolve(raw);
+  const rel = path.relative(rootAbs, targetAbs);
+  if (
+    !rel
+    || rel === '.'
+    || rel === '..'
+    || rel.includes(path.sep)
+    || rel.includes('/')
+    || rel.includes('\\')
+    || !ALLOWED_INSTALLER_EXT_RE.test(rel)
+  ) {
+    throw new Error('Tệp cài đặt nằm ngoài thư mục cập nhật');
+  }
+  const lower = rel.toLowerCase();
+  if (platform === 'win32' && !lower.endsWith('.exe')) {
+    throw new Error('Tệp cài đặt Windows phải có phần mở rộng .exe');
+  }
+  if (platform === 'darwin' && !lower.endsWith('.dmg')) {
+    throw new Error('Tệp cài đặt macOS phải có phần mở rộng .dmg');
+  }
+  let st;
+  try {
+    st = fs.lstatSync(targetAbs);
+  } catch {
+    throw new Error('Không tìm thấy tệp cài đặt');
+  }
+  if (st.isSymbolicLink() || !st.isFile() || st.size <= 0 || st.size > MAX_INSTALLER_BYTES) {
+    throw new Error('Tệp cài đặt không hợp lệ');
+  }
+  const realRoot = fs.realpathSync(rootAbs);
+  const realTarget = fs.realpathSync(targetAbs);
+  if (path.relative(realRoot, realTarget) !== rel) {
+    throw new Error('Tệp cài đặt nằm ngoài thư mục cập nhật');
+  }
+  return targetAbs;
+}
 
 /**
  * So sánh semver đơn giản: trả về true nếu remote > local.
@@ -35,10 +151,31 @@ function isNewerVersion(remote, local) {
 function fetchJson(url, redirectCount = 0) {
   return new Promise((resolve, reject) => {
     if (redirectCount > 8) return reject(new Error('Too many redirects'));
-    const parsed = new URL(url);
-    const mod = parsed.protocol === 'https:' ? https : http;
-    const req = mod.get(
-      url,
+    let parsed;
+    try {
+      parsed = new URL(String(url || '').trim());
+    } catch {
+      return reject(new Error('URL cập nhật không hợp lệ'));
+    }
+    const host = String(parsed.hostname || '').toLowerCase();
+    if (parsed.protocol !== 'https:' || (host !== 'api.github.com' && host !== 'github.com')) {
+      return reject(new Error('Nguồn kiểm tra cập nhật không được phép'));
+    }
+
+    let settled = false;
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err instanceof Error ? err : new Error(String(err || 'Request failed')));
+    };
+    const succeed = (val) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
+
+    const req = https.get(
+      parsed.toString(),
       {
         headers: {
           'User-Agent': 'MangaCrawler-Updater/1.0',
@@ -48,32 +185,61 @@ function fetchJson(url, redirectCount = 0) {
       },
       (res) => {
         if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-          return resolve(fetchJson(res.headers.location, redirectCount + 1));
+          res.resume?.();
+          let nextUrl;
+          try {
+            nextUrl = new URL(res.headers.location, parsed.toString()).href;
+          } catch {
+            return fail(new Error('Redirect URL không hợp lệ'));
+          }
+          fetchJson(nextUrl, redirectCount + 1).then(succeed, fail);
+          return;
         }
         if (res.statusCode !== 200) {
-          res.resume();
+          res.resume?.();
           if (res.statusCode === 403) {
-            return reject(new Error(
+            return fail(new Error(
               `Đã vượt quá giới hạn lượt kiểm tra của GitHub, vui lòng thử lại sau vài phút. Tải thủ công: ${GITHUB_RELEASES_PAGE}`
             ));
           }
-          return reject(new Error(`GitHub API HTTP ${res.statusCode}`));
+          return fail(new Error(`GitHub API HTTP ${res.statusCode}`));
         }
-        let data = '';
-        res.on('data', (chunk) => (data += chunk));
+        const contentLen = Number(res.headers?.['content-length']);
+        if (Number.isFinite(contentLen) && contentLen > MAX_RELEASE_JSON_BYTES) {
+          res.resume?.();
+          req.destroy?.();
+          return fail(new Error(`Release JSON exceeds size limit (${MAX_RELEASE_JSON_BYTES} bytes)`));
+        }
+
+        const chunks = [];
+        let totalBytes = 0;
+        res.on('data', (chunk) => {
+          if (settled) return;
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          totalBytes += buf.length;
+          if (totalBytes > MAX_RELEASE_JSON_BYTES) {
+            res.resume?.();
+            req.destroy?.();
+            fail(new Error(`Release JSON exceeds size limit (${MAX_RELEASE_JSON_BYTES} bytes)`));
+            return;
+          }
+          chunks.push(buf);
+        });
+        res.on('error', fail);
         res.on('end', () => {
+          if (settled) return;
           try {
-            resolve(JSON.parse(data));
+            succeed(JSON.parse(Buffer.concat(chunks).toString('utf8')));
           } catch (err) {
-            reject(err);
+            fail(err);
           }
         });
       }
     );
-    req.on('error', reject);
+    req.on('error', fail);
     req.on('timeout', () => {
-      req.destroy();
-      reject(new Error('Request timeout'));
+      req.destroy?.();
+      fail(new Error('Request timeout'));
     });
   });
 }
@@ -83,10 +249,27 @@ function fetchJson(url, redirectCount = 0) {
  */
 function downloadFile(url, destPath, onProgress) {
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err instanceof Error ? err : new Error(String(err || 'Download failed')));
+    };
+    const succeed = (val) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
+
     function doRequest(reqUrl, redirectCount) {
-      if (redirectCount > 15) return reject(new Error('Too many redirects'));
-      const parsed = new URL(reqUrl);
-      const mod = parsed.protocol === 'https:' ? https : http;
+      if (redirectCount > 15) return fail(new Error('Too many redirects'));
+      if (!isTrustedGitHubUrl(reqUrl, { allowCdn: true })) {
+        return fail(new Error('URL tải cập nhật không thuộc máy chủ GitHub hợp lệ'));
+      }
+      if (isSymlinkOnDisk(destPath) || isSymlinkOnDisk(path.dirname(destPath))) {
+        return fail(new Error('Đích tải cập nhật không được phép là symlink'));
+      }
+      const parsed = new URL(String(reqUrl).trim());
       const options = {
         hostname: parsed.hostname,
         path: parsed.pathname + parsed.search,
@@ -97,40 +280,94 @@ function downloadFile(url, destPath, onProgress) {
         },
       };
 
-      const req = mod.request(options, (res) => {
+      const req = https.request(options, (res) => {
         if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-          res.resume();
-          const nextUrl = new URL(res.headers.location, reqUrl).href;
+          res.resume?.();
+          let nextUrl;
+          try {
+            nextUrl = new URL(res.headers.location, parsed.href).href;
+          } catch {
+            return fail(new Error('Redirect URL không hợp lệ'));
+          }
           return doRequest(nextUrl, redirectCount + 1);
         }
         if (res.statusCode !== 200) {
-          res.resume();
-          return reject(new Error(`HTTP ${res.statusCode}`));
+          res.resume?.();
+          return fail(new Error(`HTTP ${res.statusCode}`));
         }
 
-        const contentType = String(res.headers['content-type'] || '');
+        const contentType = String(res.headers?.['content-type'] || '');
         if (contentType.includes('text/html')) {
-          res.resume();
-          return reject(new Error('Máy chủ trả về HTML thay vì file cài đặt'));
+          res.resume?.();
+          return fail(new Error('Máy chủ trả về HTML thay vì file cài đặt'));
         }
 
-        const total = parseInt(res.headers['content-length'] || '0', 10);
+        const total = parseInt(res.headers?.['content-length'] || '0', 10);
+        if (Number.isFinite(total) && total > MAX_INSTALLER_BYTES) {
+          res.resume?.();
+          req.destroy?.();
+          return fail(new Error('Kích thước file cài đặt vượt quá giới hạn'));
+        }
         let downloaded = 0;
-        const out = fs.createWriteStream(destPath);
+        const partSuffix = `${process.pid}-${Date.now()}-${crypto.randomBytes(6).toString('hex')}`;
+        const partPath = `${destPath}.part-${partSuffix}`;
+        const out = fs.createWriteStream(partPath);
+        let failed = false;
+        const removePartFile = () => {
+          try { fs.rmSync(partPath, { force: true }); } catch { /* ignore */ }
+        };
+        const cleanupAndFail = (err) => {
+          if (failed) return;
+          failed = true;
+          try { req.destroy(); } catch { /* ignore */ }
+          if (out.closed) {
+            removePartFile();
+            fail(err);
+            return;
+          }
+          out.once('close', () => {
+            removePartFile();
+            fail(err);
+          });
+          try { out.destroy(); } catch {
+            removePartFile();
+            fail(err);
+          }
+        };
+
+        res.on('error', cleanupAndFail);
+        out.on('error', cleanupAndFail);
         res.on('data', (chunk) => {
+          if (settled || failed) return;
           downloaded += chunk.length;
+          if (downloaded > MAX_INSTALLER_BYTES) {
+            cleanupAndFail(new Error('Kích thước file cài đặt vượt quá giới hạn'));
+            return;
+          }
           if (onProgress) {
             onProgress({ downloaded, total, percent: total > 0 ? Math.round((downloaded / total) * 100) : -1 });
           }
         });
+        out.on('finish', () => {
+          if (settled) return;
+          try {
+            if (isSymlinkOnDisk(path.dirname(destPath)) || isSymlinkOnDisk(destPath)) {
+              throw new Error('Đường dẫn đích cập nhật không được phép là symlink');
+            }
+            fs.renameSync(partPath, destPath);
+            succeed(destPath);
+          } catch (renameErr) {
+            cleanupAndFail(renameErr);
+          }
+        });
         res.pipe(out);
-        out.on('finish', () => resolve(destPath));
-        out.on('error', reject);
-        res.on('error', reject);
       });
 
-      req.on('error', reject);
-      req.on('timeout', () => { req.destroy(); reject(new Error('Download timeout')); });
+      req.on('error', fail);
+      req.on('timeout', () => {
+        req.destroy?.();
+        fail(new Error('Download timeout'));
+      });
       req.end();
     }
 
@@ -141,8 +378,17 @@ function downloadFile(url, destPath, onProgress) {
 /**
  * Xác định link và file từ danh sách assets của GitHub Release tương ứng với OS và CPU arch.
  */
-function resolveGitHubDownloadInfo(assets, platform = process.platform, arch = process.arch, remoteVersion = '') {
-  if (!Array.isArray(assets) || !assets.length) return null;
+function resolveGitHubDownloadInfo(rawAssets, platform = process.platform, arch = process.arch, remoteVersion = '') {
+  if (!Array.isArray(rawAssets) || !rawAssets.length) return null;
+  const assets = rawAssets.filter(
+    (a) =>
+      a
+      && typeof a === 'object'
+      && typeof a.name === 'string'
+      && !CONTROL_CHAR_RE.test(a.name)
+      && isTrustedGitHubUrl(a.browser_download_url, { allowCdn: true })
+  );
+  if (!assets.length) return null;
 
   if (platform === 'darwin') {
     if (arch === 'arm64') {
@@ -224,8 +470,8 @@ async function checkForUpdate(customUrl) {
 
   const platform = process.platform;
   const arch = process.arch;
-  const githubApiUrl = (customUrl && !String(customUrl).includes('google.com'))
-    ? customUrl
+  const githubApiUrl = isTrustedGitHubUrl(customUrl, { allowCdn: false })
+    ? String(customUrl).trim()
     : GITHUB_LATEST_API;
 
   const release = await fetchJson(githubApiUrl);
@@ -247,7 +493,7 @@ async function checkForUpdate(customUrl) {
     arch,
     changelog,
     releaseDate,
-    releaseUrl: release.html_url || '',
+    releaseUrl: isTrustedGitHubUrl(release.html_url, { allowCdn: true }) ? String(release.html_url).trim() : '',
     source: 'github',
   };
 }
@@ -259,10 +505,21 @@ async function downloadUpdate(downloadInfo, onProgress) {
   if (!downloadInfo?.url || !downloadInfo?.filename) {
     throw new Error('Thiếu thông tin download');
   }
-  const tempDir = path.join(app.getPath('temp'), 'manga-crawler-update');
+  if (!isTrustedGitHubUrl(downloadInfo.url, { allowCdn: true })) {
+    throw new Error('URL tải cập nhật không thuộc máy chủ GitHub hợp lệ');
+  }
+  const tempDir = getUpdateTempDir();
+  if (isSymlinkOnDisk(tempDir)) {
+    throw new Error('Thư mục tạm cập nhật không được phép là symlink');
+  }
   fs.mkdirSync(tempDir, { recursive: true });
-  const destPath = path.join(tempDir, downloadInfo.filename);
-  if (fs.existsSync(destPath)) fs.unlinkSync(destPath);
+  if (isSymlinkOnDisk(tempDir)) {
+    throw new Error('Thư mục tạm cập nhật không được phép là symlink');
+  }
+  const destPath = resolveSafeUpdateFilePath(tempDir, downloadInfo.filename);
+  if (isSymlinkOnDisk(destPath)) {
+    throw new Error('File đích cập nhật không được phép là symlink');
+  }
 
   await downloadFile(downloadInfo.url, destPath, onProgress);
   return destPath;
@@ -274,6 +531,7 @@ async function downloadUpdate(downloadInfo, onProgress) {
  * macOS DMG: mount → copy .app → relaunch.
  */
 async function installUpdate(filePath) {
+  const safeFilePath = validateUpdateInstallerPath(filePath);
   const platform = process.platform;
 
   if (platform === 'win32') {
@@ -289,7 +547,7 @@ async function installUpdate(filePath) {
     try {
       // Spawn installer process với detached mode
       // Không dùng execFile vì cần installer chạy độc lập sau khi app quit
-      const child = spawn(filePath, ['/S', '--updated'], {
+      const child = spawn(safeFilePath, ['/S', '--updated'], {
         detached: true,
         stdio: 'ignore',
       });
@@ -306,11 +564,16 @@ async function installUpdate(filePath) {
         app.quit();
       });
       
-      return { action: 'installer_started', filePath };
+      return { action: 'installer_started', filePath: safeFilePath };
     } catch (err) {
       // Fallback: mở thư mục nếu không chạy được installer
-      await shell.openPath(path.dirname(filePath));
-      return { action: 'opened_folder', filePath, fallback: true, error: String(err?.message || err) };
+      await shell.openPath(path.dirname(safeFilePath));
+      return {
+        action: 'opened_folder',
+        filePath: safeFilePath,
+        fallback: true,
+        error: String(err?.message || err),
+      };
     }
   }
 
@@ -320,14 +583,28 @@ async function installUpdate(filePath) {
     const execFileAsync = util.promisify(execFile);
     const mountPoint = `/Volumes/MangaCrawlerUpdate_${Date.now()}`;
 
-    await execFileAsync('hdiutil', ['attach', filePath, '-mountpoint', mountPoint, '-nobrowse', '-quiet']);
+    await execFileAsync('hdiutil', ['attach', safeFilePath, '-mountpoint', mountPoint, '-nobrowse', '-quiet']);
     try {
       const entries = fs.readdirSync(mountPoint);
       const appName = entries.find((e) => e.endsWith('.app'));
-      if (!appName) throw new Error('Không tìm thấy .app trong DMG');
+      if (
+        !appName
+        || CONTROL_CHAR_RE.test(appName)
+        || appName.includes('/')
+        || appName.includes('\\')
+        || appName.includes('..')
+      ) {
+        throw new Error('Không tìm thấy .app trong DMG');
+      }
 
       const srcApp = path.join(mountPoint, appName);
-      const destApp = path.join('/Applications', appName);
+      if (isSymlinkOnDisk(srcApp)) {
+        throw new Error('Gói ứng dụng DMG không hợp lệ');
+      }
+      const destApp = path.resolve('/Applications', appName);
+      if (!destApp.startsWith('/Applications/') || isSymlinkOnDisk(destApp)) {
+        throw new Error('Đường dẫn ứng dụng đích không hợp lệ');
+      }
 
       if (fs.existsSync(destApp)) await execFileAsync('rm', ['-rf', destApp]);
       await execFileAsync('cp', ['-R', srcApp, '/Applications/']);
@@ -345,10 +622,10 @@ async function installUpdate(filePath) {
   if (platform === 'linux') {
     // AppImage: thay thế file AppImage đang chạy rồi khởi động lại.
     const currentAppImage = process.env.APPIMAGE;
-    if (filePath.endsWith('.AppImage') && currentAppImage && fs.existsSync(currentAppImage)) {
+    if (safeFilePath.endsWith('.AppImage') && currentAppImage && fs.existsSync(currentAppImage)) {
       const tmpTarget = `${currentAppImage}.new-${Date.now()}`;
       try {
-        fs.copyFileSync(filePath, tmpTarget);
+        fs.copyFileSync(safeFilePath, tmpTarget);
         fs.chmodSync(tmpTarget, 0o755);
         fs.renameSync(tmpTarget, currentAppImage);
         app.relaunch({ execPath: currentAppImage, args: process.argv.slice(1) });
@@ -357,17 +634,17 @@ async function installUpdate(filePath) {
       } catch (err) {
         // Không có quyền ghi vào thư mục chứa AppImage → để người dùng tự thay thế.
         try { fs.rmSync(tmpTarget, { force: true }); } catch {}
-        try { fs.chmodSync(filePath, 0o755); } catch {}
-        shell.showItemInFolder(filePath);
-        return { action: 'opened_folder', filePath, fallback: true, error: String(err?.message || err) };
+        try { fs.chmodSync(safeFilePath, 0o755); } catch {}
+        shell.showItemInFolder(safeFilePath);
+        return { action: 'opened_folder', safeFilePath, fallback: true, error: String(err?.message || err) };
       }
     }
     // .deb hoặc không chạy từ AppImage: mở thư mục chứa file để người dùng tự cài.
-    if (filePath.endsWith('.AppImage')) {
-      try { fs.chmodSync(filePath, 0o755); } catch {}
+    if (safeFilePath.endsWith('.AppImage')) {
+      try { fs.chmodSync(safeFilePath, 0o755); } catch {}
     }
-    shell.showItemInFolder(filePath);
-    return { action: 'opened_folder', filePath };
+    shell.showItemInFolder(safeFilePath);
+    return { action: 'opened_folder', safeFilePath };
   }
 
   throw new Error(`Nền tảng không hỗ trợ: ${platform}`);
@@ -379,6 +656,10 @@ module.exports = {
   installUpdate,
   resolveGitHubDownloadInfo,
   isNewerVersion,
+  isTrustedGitHubUrl,
+  resolveSafeUpdateFilePath,
+  validateUpdateInstallerPath,
+  getUpdateTempDir,
   GITHUB_REPO,
   GITHUB_LATEST_API,
 };

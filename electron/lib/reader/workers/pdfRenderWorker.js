@@ -22,7 +22,14 @@ const { parentPort } = require('worker_threads');
 const { pathToFileURL } = require('url');
 const fs = require('fs');
 
-/** sessionId → { pdfDoc, scale } */
+const MAX_PDF_FILE_BYTES = 250 * 1024 * 1024;
+const MAX_CONCURRENT_SESSIONS = 16;
+const MIN_RENDER_SCALE = 0.25;
+const MAX_RENDER_SCALE = 4.0;
+const MAX_CANVAS_DIM = 8192;
+const MAX_CANVAS_PIXELS = 33_554_432;
+
+/** sessionId → { pdfDoc, scale, numPages } */
 const SESSIONS = new Map();
 
 let pdfjsPromise = null;
@@ -44,38 +51,66 @@ async function loadPdfjs() {
 // Serial chain: one task at a time to avoid concurrent writes to the same pdfDoc.
 let chain = Promise.resolve();
 
-parentPort.on('message', (task) => {
-  chain = chain.then(() => handleTask(task)).catch(() => {});
-});
+if (parentPort) {
+  parentPort.on('message', (task) => {
+    chain = chain.then(() => handleTask(task, parentPort)).catch(() => {});
+  });
+}
 
-async function handleTask(task) {
+async function handleTask(task, port = parentPort) {
+  if (!task || typeof task !== 'object' || !port) return;
   const { id, type } = task;
   try {
     if (type === 'openSession') {
-      await handleOpenSession(id, task);
+      await handleOpenSession(id, task, port);
     } else if (type === 'renderPage') {
-      await handleRenderPage(id, task);
+      await handleRenderPage(id, task, port);
     } else if (type === 'closeSession') {
-      handleCloseSession(id, task);
+      handleCloseSession(id, task, port);
     } else if (type === 'closeAll') {
-      handleCloseAll(id);
+      handleCloseAll(id, port);
     } else {
-      parentPort.postMessage({ id, ok: false, error: `Unknown task type: ${type}` });
+      port.postMessage({ id, ok: false, error: `Unknown task type: ${type}` });
     }
   } catch (e) {
-    parentPort.postMessage({ id, ok: false, error: String(e?.message || e) });
+    port.postMessage({ id, ok: false, error: String(e?.message || e) });
   }
 }
 
-async function handleOpenSession(id, task) {
-  const { sessionId, pdfPath, scale } = task;
+async function handleOpenSession(id, task, port = parentPort) {
+  const { sessionId, pdfPath, scale } = task || {};
+  if (typeof sessionId !== 'string' || !sessionId.trim() || sessionId.length > 128) {
+    port.postMessage({ id, ok: false, error: 'Invalid sessionId' });
+    return;
+  }
+  if (typeof pdfPath !== 'string' || !pdfPath.trim() || pdfPath.includes('\0')) {
+    port.postMessage({ id, ok: false, error: 'Invalid pdfPath' });
+    return;
+  }
+  if (!SESSIONS.has(sessionId) && SESSIONS.size >= MAX_CONCURRENT_SESSIONS) {
+    port.postMessage({ id, ok: false, error: 'Quá nhiều phiên PDF đang mở cùng lúc.' });
+    return;
+  }
+
+  let st;
+  try {
+    st = await fs.promises.stat(pdfPath);
+  } catch (e) {
+    port.postMessage({ id, ok: false, error: String(e?.message || e) });
+    return;
+  }
+  if (!st.isFile() || st.size <= 0 || st.size > MAX_PDF_FILE_BYTES) {
+    port.postMessage({ id, ok: false, error: 'Tệp PDF không hợp lệ hoặc vượt quá giới hạn dung lượng.' });
+    return;
+  }
+
   const pdfjsLib = await loadPdfjs();
 
   let data;
   try {
     data = await fs.promises.readFile(pdfPath);
   } catch (e) {
-    parentPort.postMessage({ id, ok: false, error: String(e?.message || e) });
+    port.postMessage({ id, ok: false, error: String(e?.message || e) });
     return;
   }
 
@@ -99,64 +134,105 @@ async function handleOpenSession(id, task) {
       msg.includes('passwordexception') ||
       msg.includes('no password given')
     ) {
-      parentPort.postMessage({ id, ok: false, error: 'PDF có mật khẩu, không đọc được.' });
+      port.postMessage({ id, ok: false, error: 'PDF có mật khẩu, không đọc được.' });
       return;
     }
-    parentPort.postMessage({ id, ok: false, error: String(e?.message || e) || 'Không mở được PDF.' });
+    port.postMessage({ id, ok: false, error: String(e?.message || e) || 'Không mở được PDF.' });
     return;
   }
 
   const numPages = Number(pdfDoc.numPages) || 0;
   if (numPages <= 0) {
     try { await pdfDoc.destroy(); } catch { /* */ }
-    parentPort.postMessage({ id, ok: false, error: 'PDF không có trang nào.' });
+    port.postMessage({ id, ok: false, error: 'PDF không có trang nào.' });
     return;
   }
 
-  SESSIONS.set(sessionId, { pdfDoc, scale: Number(scale) || 1.5 });
-  parentPort.postMessage({ id, ok: true, numPages });
+  const existing = SESSIONS.get(sessionId);
+  if (existing) {
+    try { existing.pdfDoc.destroy(); } catch { /* */ }
+  }
+
+  const rawScale = Number(scale);
+  const safeScale = Number.isFinite(rawScale)
+    ? Math.max(MIN_RENDER_SCALE, Math.min(MAX_RENDER_SCALE, rawScale))
+    : 1.5;
+
+  SESSIONS.set(sessionId, { pdfDoc, scale: safeScale, numPages });
+  port.postMessage({ id, ok: true, numPages });
 }
 
-async function handleRenderPage(id, task) {
-  const { sessionId, pageIndex } = task;
+async function handleRenderPage(id, task, port = parentPort) {
+  const { sessionId, pageIndex } = task || {};
   const session = SESSIONS.get(sessionId);
   if (!session) {
-    parentPort.postMessage({ id, ok: false, error: 'Session không tồn tại trong PDF worker.' });
+    port.postMessage({ id, ok: false, error: 'Session không tồn tại trong PDF worker.' });
+    return;
+  }
+
+  const totalPages = session.numPages || Number(session.pdfDoc?.numPages) || 0;
+  if (!Number.isInteger(pageIndex) || pageIndex < 1 || (totalPages > 0 && pageIndex > totalPages)) {
+    port.postMessage({ id, ok: false, error: 'Số trang PDF không hợp lệ.' });
     return;
   }
 
   const { createCanvas } = require('@napi-rs/canvas');
   const page = await session.pdfDoc.getPage(pageIndex);
   try {
-    const viewport = page.getViewport({ scale: session.scale });
-    const width = Math.max(1, Math.floor(viewport.width));
-    const height = Math.max(1, Math.floor(viewport.height));
+    let viewport = page.getViewport({ scale: session.scale });
+    let width = Math.max(1, Math.floor(viewport.width));
+    let height = Math.max(1, Math.floor(viewport.height));
+    if (width > MAX_CANVAS_DIM || height > MAX_CANVAS_DIM || width * height > MAX_CANVAS_PIXELS) {
+      const factor = Math.min(
+        MAX_CANVAS_DIM / width,
+        MAX_CANVAS_DIM / height,
+        Math.sqrt(MAX_CANVAS_PIXELS / (width * height))
+      );
+      viewport = page.getViewport({ scale: session.scale * factor });
+      width = Math.max(1, Math.min(MAX_CANVAS_DIM, Math.floor(viewport.width)));
+      height = Math.max(1, Math.min(MAX_CANVAS_DIM, Math.floor(viewport.height)));
+    }
     const canvas = createCanvas(width, height);
     const ctx = canvas.getContext('2d');
     await page.render({ canvasContext: ctx, viewport, canvas }).promise;
     // canvas.encode() is async — offloads PNG compression to Rust thread pool
     // so it doesn't block even within this worker thread.
     const buffer = await canvas.encode('png');
-    parentPort.postMessage({ id, ok: true, buffer });
+    port.postMessage({ id, ok: true, buffer });
   } finally {
     try { page.cleanup(); } catch { /* */ }
   }
 }
 
-function handleCloseSession(id, task) {
-  const { sessionId } = task;
+function handleCloseSession(id, task, port = parentPort) {
+  const { sessionId } = task || {};
   const session = SESSIONS.get(sessionId);
   if (session) {
     try { session.pdfDoc.destroy(); } catch { /* */ }
     SESSIONS.delete(sessionId);
   }
-  parentPort.postMessage({ id, ok: true });
+  port.postMessage({ id, ok: true });
 }
 
-function handleCloseAll(id) {
+function handleCloseAll(id, port = parentPort) {
   for (const [sid, session] of SESSIONS) {
     try { session.pdfDoc.destroy(); } catch { /* */ }
     SESSIONS.delete(sid);
   }
-  parentPort.postMessage({ id, ok: true });
+  port.postMessage({ id, ok: true });
 }
+
+module.exports = {
+  handleTask,
+  handleOpenSession,
+  handleRenderPage,
+  handleCloseSession,
+  handleCloseAll,
+  MAX_PDF_FILE_BYTES,
+  MAX_CONCURRENT_SESSIONS,
+  MIN_RENDER_SCALE,
+  MAX_RENDER_SCALE,
+  MAX_CANVAS_DIM,
+  MAX_CANVAS_PIXELS,
+  _SESSIONS: SESSIONS,
+};

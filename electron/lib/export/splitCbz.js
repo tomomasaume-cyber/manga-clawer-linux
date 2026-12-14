@@ -1,9 +1,72 @@
+'use strict';
+
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const { finished } = require('stream/promises');
 const archiver = require('archiver');
 const { extractCbzWithEncoding } = require('../reader/extractCbzWithEncoding');
+
+const MAX_WALK_DEPTH = 16;
+const MAX_TOTAL_IMAGES = 20_000;
+const MAX_PARTS = 500;
+const MAX_INPUT_CBZ_BYTES = 2 * 1024 * 1024 * 1024;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const DARWIN_SYSTEM_SYMLINK_PARENTS = new Set(['/var', '/tmp', '/etc']);
+
+function hasControlChars(val) {
+  return typeof val === 'string' && CONTROL_CHAR_RE.test(val);
+}
+
+function isSymlinkSync(targetPath) {
+  try {
+    return fs.lstatSync(targetPath).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+function hasUnsafeParentDir(targetPath) {
+  let cur = path.dirname(path.resolve(targetPath));
+  while (true) {
+    if (!((process.platform === 'darwin' || os.type() === 'Darwin') && DARWIN_SYSTEM_SYMLINK_PARENTS.has(cur))) {
+      try {
+        const st = fs.lstatSync(cur);
+        if (st.isSymbolicLink() || !st.isDirectory()) return true;
+      } catch (err) {
+        if (!err || err.code !== 'ENOENT') return true;
+      }
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return false;
+}
+
+function ensureSafeDirSync(dirPath, errMsg = 'Thư mục xuất không được là symlink.') {
+  if (hasUnsafeParentDir(dirPath)) {
+    throw new Error(errMsg);
+  }
+  let st = null;
+  try {
+    st = fs.lstatSync(dirPath);
+  } catch (err) {
+    if (!err || err.code !== 'ENOENT') throw err;
+  }
+  if (st) {
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(errMsg);
+    }
+    return;
+  }
+  fs.mkdirSync(dirPath, { recursive: true });
+  const created = fs.lstatSync(dirPath);
+  if (created.isSymbolicLink() || !created.isDirectory()) {
+    throw new Error(errMsg);
+  }
+}
 
 /**
  * Build the Part_File name for a given part index.
@@ -31,6 +94,7 @@ function buildPartFileName(baseName, partIndex1Based, totalParts) {
  * @returns {Array<string[]>}  — array of parts, each part is an array of chapter names
  */
 function packChaptersIntoParts(chapters, maxBytes) {
+  if (!Array.isArray(chapters)) return [];
   const parts = [];
   let currentPart = [];
   let currentSize = 0;
@@ -59,16 +123,41 @@ function packChaptersIntoParts(chapters, maxBytes) {
  * @param {string} outPath
  * @param {(archive: import('archiver').Archiver) => void} feedArchive
  */
+function isValidSingleLevelName(name) {
+  if (typeof name !== 'string' || !name || name.length > 200 || /[\u0000-\u001f\u007f]/.test(name)) return false;
+  if (name === '.' || name === '..') return false;
+  if (name.includes('/') || name.includes('\\') || /^[a-zA-Z]:/.test(name)) return false;
+  return true;
+}
+
 async function runArchiveToFile(outPath, feedArchive) {
-  const output = fs.createWriteStream(outPath);
+  if (isSymlinkSync(outPath) || hasUnsafeParentDir(outPath)) {
+    throw new Error('Refusing to overwrite symlink output path');
+  }
+  const tmpOutPath = `${outPath}.part-${process.pid}-${Date.now()}-${crypto.randomBytes(6).toString('hex')}`;
+  const output = fs.createWriteStream(tmpOutPath, { flags: 'wx', mode: 0o600 });
   const archive = archiver('zip');
   archive.on('error', (err) => {
     output.destroy(err);
   });
-  archive.pipe(output);
-  feedArchive(archive);
-  await archive.finalize();
-  await finished(output);
+  try {
+    archive.pipe(output);
+    feedArchive(archive);
+    await archive.finalize();
+    await finished(output);
+    if (isSymlinkSync(outPath) || hasUnsafeParentDir(outPath)) {
+      throw new Error('Refusing to overwrite symlink output path');
+    }
+    fs.renameSync(tmpOutPath, outPath);
+  } catch (err) {
+    output.destroy();
+    try {
+      fs.unlinkSync(tmpOutPath);
+    } catch {
+      /* ignore temp cleanup errors */
+    }
+    throw err;
+  }
 }
 
 /**
@@ -78,7 +167,8 @@ async function runArchiveToFile(outPath, feedArchive) {
  * @param {string} [base]
  * @returns {string[]}
  */
-function collectFilesRecursive(dir, base = '') {
+function collectFilesRecursive(dir, base = '', depth = 0, state = { count: 0 }) {
+  if (depth > MAX_WALK_DEPTH || state.count >= MAX_TOTAL_IMAGES) return [];
   const results = [];
   let entries;
   try {
@@ -87,10 +177,21 @@ function collectFilesRecursive(dir, base = '') {
     return results;
   }
   for (const entry of entries) {
+    if (state.count >= MAX_TOTAL_IMAGES) break;
+    if (typeof entry.isSymbolicLink === 'function' && entry.isSymbolicLink()) continue;
+    const fullEntry = path.join(dir, entry.name);
+    let entryStat;
+    try {
+      entryStat = fs.lstatSync(fullEntry);
+    } catch {
+      continue;
+    }
+    if (entryStat.isSymbolicLink()) continue;
     const rel = base ? `${base}/${entry.name}` : entry.name;
-    if (entry.isDirectory()) {
-      results.push(...collectFilesRecursive(path.join(dir, entry.name), rel));
-    } else {
+    if (entryStat.isDirectory()) {
+      results.push(...collectFilesRecursive(fullEntry, rel, depth + 1, state));
+    } else if (entryStat.isFile()) {
+      state.count += 1;
       results.push(rel);
     }
   }
@@ -120,25 +221,75 @@ function naturalCompare(a, b) {
  * @returns {Promise<{ ok: true, outputFiles: string[] } | { ok: false, error: string }>}
  */
 async function splitCbz(opts) {
-  const inputFile = String(opts.inputFile || '').trim();
-  const outputDir = String(opts.outputDir || '').trim();
+  if (!opts || typeof opts !== 'object') {
+    return { ok: false, error: 'Tham số không hợp lệ.' };
+  }
+  if (typeof opts.inputFile !== 'string' || hasControlChars(opts.inputFile) || !opts.inputFile.trim()) {
+    return { ok: false, error: 'Đường dẫn file đầu vào không hợp lệ.' };
+  }
+  if (typeof opts.outputDir !== 'string' || hasControlChars(opts.outputDir) || !opts.outputDir.trim()) {
+    return { ok: false, error: 'Thư mục xuất không hợp lệ.' };
+  }
+  const inputFile = opts.inputFile.trim();
+  const outputDir = opts.outputDir.trim();
   const maxBytes = Number(opts.maxBytes);
-  const onProgress = opts.onProgress;
+  const onProgress = typeof opts.onProgress === 'function' ? opts.onProgress : undefined;
+
+  let existingOutStat = null;
+  try {
+    existingOutStat = fs.lstatSync(outputDir);
+  } catch {
+    existingOutStat = null;
+  }
+  if (
+    hasUnsafeParentDir(outputDir) ||
+    (existingOutStat && (existingOutStat.isSymbolicLink() || !existingOutStat.isDirectory()))
+  ) {
+    return { ok: false, error: 'Thư mục xuất không được là symlink hoặc không phải thư mục.' };
+  }
+  if (!Number.isFinite(maxBytes) || maxBytes <= 0) {
+    return { ok: false, error: 'Kích thước tối đa mỗi phần phải lớn hơn 0.' };
+  }
+
   // Allow caller to override the base name used for Part files
-  const baseName = String(opts.outputBaseName || '').trim() || path.basename(inputFile, path.extname(inputFile));
+  if (opts.outputBaseName !== undefined && opts.outputBaseName !== null) {
+    if (typeof opts.outputBaseName !== 'string' || hasControlChars(opts.outputBaseName)) {
+      return { ok: false, error: 'Tên file xuất không hợp lệ.' };
+    }
+  }
+  const customBaseName = typeof opts.outputBaseName === 'string' ? opts.outputBaseName.trim() : '';
+  if (customBaseName && !isValidSingleLevelName(customBaseName)) {
+    return { ok: false, error: 'Tên file xuất không hợp lệ.' };
+  }
+  const baseName = customBaseName || path.basename(inputFile, path.extname(inputFile));
+  if (!isValidSingleLevelName(baseName)) {
+    return { ok: false, error: 'Tên file xuất không hợp lệ.' };
+  }
 
   const tempDir = path.join(
     os.tmpdir(),
-    `splitCbz_${Date.now()}_${Math.random().toString(36).slice(2)}`
+    `splitCbz_${Date.now()}_${crypto.randomBytes(6).toString('hex')}`
   );
 
   try {
-    if (!fs.existsSync(inputFile)) {
+    let inputStat = null;
+    try {
+      inputStat = fs.lstatSync(inputFile);
+    } catch {
+      inputStat = null;
+    }
+    if (!inputStat) {
       return { ok: false, error: `Không tìm thấy file: ${inputFile}` };
     }
+    if (hasUnsafeParentDir(inputFile) || inputStat.isSymbolicLink() || !inputStat.isFile()) {
+      return { ok: false, error: `File đầu vào không hợp lệ (symlink hoặc thư mục): ${inputFile}` };
+    }
+    if (inputStat.size > MAX_INPUT_CBZ_BYTES) {
+      return { ok: false, error: `File đầu vào vượt quá giới hạn dung lượng: ${inputFile}` };
+    }
 
-    fs.mkdirSync(outputDir, { recursive: true });
-    fs.mkdirSync(tempDir, { recursive: true });
+    ensureSafeDirSync(outputDir, 'Thư mục xuất không được là symlink hoặc không phải thư mục.');
+    ensureSafeDirSync(tempDir, 'Thư mục tạm không hợp lệ.');
 
     // 1. Extract
     try {
@@ -159,12 +310,16 @@ async function splitCbz(opts) {
     }
 
     // Build image metadata: { relPath, absPath, size }
-    const images = imagePaths.map((relPath) => {
+    const images = [];
+    for (const relPath of imagePaths) {
       const absPath = path.join(tempDir, relPath);
-      let size = 0;
-      try { size = fs.statSync(absPath).size; } catch (_) { /* ignore */ }
-      return { relPath, absPath, size };
-    });
+      try {
+        const st = fs.lstatSync(absPath);
+        if (!st.isSymbolicLink() && st.isFile()) {
+          images.push({ relPath, absPath, size: st.size || 0 });
+        }
+      } catch (_) { /* ignore */ }
+    }
 
     // 3. Bin-pack images into parts by maxBytes
     // Each image is one unit — never split an image across parts.
@@ -183,6 +338,9 @@ async function splitCbz(opts) {
       currentSize += img.size;
     }
     if (currentPart.length > 0) parts.push(currentPart);
+    if (parts.length > MAX_PARTS) {
+      return { ok: false, error: `Số phần tách vượt quá giới hạn cho phép (${MAX_PARTS}).` };
+    }
 
     // 4. Pack each part into a flat CBZ (images at root, renamed sequentially)
     const totalParts = parts.length;
@@ -233,4 +391,7 @@ module.exports = {
   splitCbz,
   buildPartFileName,
   packChaptersIntoParts,
+  MAX_WALK_DEPTH,
+  MAX_TOTAL_IMAGES,
+  MAX_PARTS,
 };

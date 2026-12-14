@@ -30,6 +30,11 @@ const { safePdfBaseName, safePartPdfBaseName } = require('./exportPdf');
 const EPUB_BASE_OVERHEAD = 12 * 1024;
 const EPUB_PER_IMAGE_OVERHEAD = 2 * 1024;
 const MAX_EPUB_BASENAME = 180;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const XML_CTRL_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
+const MAX_RECURSE_DEPTH = 8;
+const MAX_EPUB_IMAGE_BYTES = 100 * 1024 * 1024;
+const DARWIN_SYSTEM_SYMLINK_PARENTS = new Set(['/var', '/tmp', '/etc']);
 
 /** Formats Amazon STK mishandles — convert to high-quality JPEG (not PNG). */
 const CONVERT_TO_JPEG_EXTS = new Set(['.webp', '.bmp', '.avif', '.heic', '.heif', '.tif', '.tiff']);
@@ -42,8 +47,35 @@ const MIME_BY_EXT = {
   '.gif': 'image/gif',
 };
 
+function isSymlinkSync(targetPath) {
+  try {
+    return fs.lstatSync(targetPath).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+function hasUnsafeParentDir(targetPath) {
+  let cur = path.dirname(path.resolve(targetPath));
+  while (true) {
+    if (!((process.platform === 'darwin' || os.type() === 'Darwin') && DARWIN_SYSTEM_SYMLINK_PARENTS.has(cur))) {
+      try {
+        const st = fs.lstatSync(cur);
+        if (st.isSymbolicLink() || !st.isDirectory()) return true;
+      } catch (err) {
+        if (!err || err.code !== 'ENOENT') return true;
+      }
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return false;
+}
+
 function escapeXml(s) {
   return String(s || '')
+    .replace(XML_CTRL_RE, '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
@@ -70,8 +102,9 @@ function collectChapterImages(chapterDir, flatten, listOptions = {}) {
     }
   }
 
-  function recurse(dir, base) {
+  function recurse(dir, base, depth = 0) {
     const results = [];
+    if (depth > MAX_RECURSE_DEPTH) return results;
     let entries;
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -79,10 +112,19 @@ function collectChapterImages(chapterDir, flatten, listOptions = {}) {
       return results;
     }
     for (const e of entries) {
+      if (e.isSymbolicLink()) continue;
+      const fullEntry = path.join(dir, e.name);
+      let entryStat;
+      try {
+        entryStat = fs.lstatSync(fullEntry);
+      } catch {
+        continue;
+      }
+      if (entryStat.isSymbolicLink()) continue;
       const rel = base ? `${base}/${e.name}` : e.name;
-      if (e.isDirectory()) {
-        results.push(...recurse(path.join(dir, e.name), rel));
-      } else if (IMAGE_EXT.has(path.extname(e.name).toLowerCase())) {
+      if (entryStat.isDirectory()) {
+        results.push(...recurse(fullEntry, rel, depth + 1));
+      } else if (entryStat.isFile() && IMAGE_EXT.has(path.extname(e.name).toLowerCase())) {
         results.push(rel);
       }
     }
@@ -95,8 +137,11 @@ function collectChapterImages(chapterDir, flatten, listOptions = {}) {
 }
 
 function assertChapterDirUnderManga(mangaDirResolved, chapterDirResolved) {
-  const rel = path.relative(mangaDirResolved, chapterDirResolved);
-  if (rel.startsWith('..') || path.isAbsolute(rel)) {
+  const isWin = process.platform === 'win32';
+  const a = isWin ? mangaDirResolved.toLowerCase() : mangaDirResolved;
+  const b = isWin ? chapterDirResolved.toLowerCase() : chapterDirResolved;
+  const rel = path.relative(a, b);
+  if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
     throw new Error('Đường dẫn chương không hợp lệ.');
   }
 }
@@ -115,8 +160,19 @@ const MAX_KINDLE_IMAGE_DIM = 1920;
  * @returns {Promise<{ srcPath: string, ext: string, mediaType: string, tempPath: string|null, width: number, height: number }>}
  */
 async function prepareEpubImage(srcPath) {
-  const ext = path.extname(srcPath).toLowerCase() || '.jpg';
-  const meta = await sharp(srcPath).metadata();
+  if (typeof srcPath !== 'string' || !srcPath.trim() || CONTROL_CHAR_RE.test(srcPath)) {
+    throw new Error('Đường dẫn ảnh EPUB không hợp lệ.');
+  }
+  const cleanSrcPath = srcPath.trim();
+  if (hasUnsafeParentDir(cleanSrcPath)) {
+    throw new Error('Ảnh EPUB là symlink hoặc không hợp lệ.');
+  }
+  const st = fs.lstatSync(cleanSrcPath);
+  if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_EPUB_IMAGE_BYTES) {
+    throw new Error('Ảnh EPUB là symlink hoặc không hợp lệ.');
+  }
+  const ext = path.extname(cleanSrcPath).toLowerCase() || '.jpg';
+  const meta = await sharp(cleanSrcPath).metadata();
   const rawW = meta.width || 800;
   const rawH = meta.height || 1200;
   const needsResize = rawW > MAX_KINDLE_IMAGE_DIM || rawH > MAX_KINDLE_IMAGE_DIM;
@@ -394,10 +450,38 @@ const CONTAINER_XML = `<?xml version="1.0" encoding="UTF-8"?>
  * @returns {Promise<string>}
  */
 async function writeFixedLayoutEpub(opts) {
+  if (!opts || typeof opts !== 'object') {
+    throw new Error('Tham số xuất EPUB không hợp lệ.');
+  }
   const images = Array.isArray(opts.images) ? opts.images : [];
-  const outputPath = String(opts.outputPath || '').trim();
-  if (!outputPath) throw new Error('Thiếu đường dẫn file .epub.');
+  if (typeof opts.outputPath !== 'string' || CONTROL_CHAR_RE.test(opts.outputPath) || !opts.outputPath.trim()) {
+    throw new Error('Đường dẫn file .epub không hợp lệ.');
+  }
+  const outputPath = path.resolve(opts.outputPath.trim());
   if (!images.length) throw new Error('Không có ảnh để đóng gói EPUB.');
+  if (hasUnsafeParentDir(outputPath)) {
+    throw new Error('Không cho phép ghi vào thư mục symlink.');
+  }
+
+  try {
+    const existing = fs.lstatSync(outputPath);
+    if (existing.isSymbolicLink()) {
+      throw new Error('Không cho phép ghi đè symlink.');
+    }
+  } catch (err) {
+    if (err && err.code !== 'ENOENT') throw err;
+  }
+
+  const outDir = path.dirname(outputPath);
+  if (isSymlinkSync(outDir) || hasUnsafeParentDir(outputPath)) {
+    throw new Error('Không cho phép ghi vào thư mục symlink.');
+  }
+  if (!fs.existsSync(outDir)) {
+    fs.mkdirSync(outDir, { recursive: true });
+  }
+  if (isSymlinkSync(outDir) || hasUnsafeParentDir(outputPath)) {
+    throw new Error('Không cho phép ghi vào thư mục symlink.');
+  }
 
   const title = (opts.metadata && opts.metadata.title) || 'Manga';
   const creator = (opts.metadata && opts.metadata.creator) || 'Manga Crawler';
@@ -408,6 +492,9 @@ async function writeFixedLayoutEpub(opts) {
     const pages = [];
     for (let i = 0; i < images.length; i += 1) {
       const img = images[i];
+      if (!img || typeof img !== 'object') {
+        throw new Error('Thông tin ảnh EPUB không hợp lệ.');
+      }
       const prepared = await prepareEpubImage(img.path);
       if (prepared.tempPath) tempFiles.push(prepared.tempPath);
       const n = String(i + 1).padStart(4, '0');
@@ -423,33 +510,65 @@ async function writeFixedLayoutEpub(opts) {
     }
 
     await new Promise((resolve, reject) => {
-      const output = fs.createWriteStream(outputPath);
+      const tmpOutPath = `${outputPath}.part-${process.pid}-${Date.now()}-${crypto.randomBytes(6).toString('hex')}`;
+      const output = fs.createWriteStream(tmpOutPath, { flags: 'wx', mode: 0o600 });
       const archive = archiver('zip', { zlib: { level: 0 } });
-      output.on('close', resolve);
-      archive.on('error', reject);
-      archive.pipe(output);
+      let settled = false;
 
-      archive.append('application/epub+zip', { name: 'mimetype', store: true });
-      archive.append(CONTAINER_XML, { name: 'META-INF/container.xml' });
-      archive.append(buildContentOpf({ title, creator, pages, uuid }), { name: 'OEBPS/content.opf' });
-      archive.append(buildNcxToc({ uuid, title, pages }), { name: 'OEBPS/toc.ncx' });
-      archive.append(buildNavXhtml(pages), { name: 'OEBPS/nav.xhtml' });
-      archive.append(buildStyleCss(), { name: 'OEBPS/style.css' });
+      const fail = (err) => {
+        if (settled) return;
+        settled = true;
+        try { archive.abort(); } catch {}
+        output.destroy();
+        try {
+          if (fs.existsSync(tmpOutPath)) fs.unlinkSync(tmpOutPath);
+        } catch {}
+        reject(err);
+      };
 
-      for (const p of pages) {
-        archive.file(p.srcPath, { name: `OEBPS/images/${p.imageFile}`, store: true });
-        archive.append(
-          buildPageXhtml({
-            imageHref: `../images/${p.imageFile}`,
-            title: p.title,
-            width: p.width,
-            height: p.height,
-          }),
-          { name: `OEBPS/pages/${p.pageFile}` }
-        );
+      output.on('error', fail);
+      archive.on('error', fail);
+      output.on('close', () => {
+        if (settled) return;
+        try {
+          if (isSymlinkSync(outDir) || isSymlinkSync(outputPath) || hasUnsafeParentDir(outputPath)) {
+            throw new Error('Không cho phép ghi đè symlink.');
+          }
+          fs.renameSync(tmpOutPath, outputPath);
+          settled = true;
+          resolve();
+        } catch (renameErr) {
+          fail(renameErr);
+        }
+      });
+
+      try {
+        archive.pipe(output);
+
+        archive.append('application/epub+zip', { name: 'mimetype', store: true });
+        archive.append(CONTAINER_XML, { name: 'META-INF/container.xml' });
+        archive.append(buildContentOpf({ title, creator, pages, uuid }), { name: 'OEBPS/content.opf' });
+        archive.append(buildNcxToc({ uuid, title, pages }), { name: 'OEBPS/toc.ncx' });
+        archive.append(buildNavXhtml(pages), { name: 'OEBPS/nav.xhtml' });
+        archive.append(buildStyleCss(), { name: 'OEBPS/style.css' });
+
+        for (const p of pages) {
+          archive.file(p.srcPath, { name: `OEBPS/images/${p.imageFile}`, store: true });
+          archive.append(
+            buildPageXhtml({
+              imageHref: `../images/${p.imageFile}`,
+              title: p.title,
+              width: p.width,
+              height: p.height,
+            }),
+            { name: `OEBPS/pages/${p.pageFile}` }
+          );
+        }
+
+        archive.finalize();
+      } catch (syncErr) {
+        fail(syncErr);
       }
-
-      archive.finalize();
     });
   } finally {
     for (const tempFile of tempFiles) {
@@ -465,6 +584,11 @@ async function writeFixedLayoutEpub(opts) {
 }
 
 function collectAllChapterItems(opts) {
+  for (const field of [opts.baseSaveDir, opts.absoluteMangaDir]) {
+    if (typeof field === 'string' && CONTROL_CHAR_RE.test(field)) {
+      throw new Error('Đường dẫn nguồn truyện không hợp lệ.');
+    }
+  }
   const base = String(opts.baseSaveDir || '').trim();
   const mt = String(opts.mangaTitle || '').trim();
   const chapters = sortChaptersForExport(opts.chapters || []);
@@ -479,6 +603,9 @@ function collectAllChapterItems(opts) {
   for (const ch of chapters) {
     const ct = String(ch.title || '').trim();
     if (!ct) continue;
+    if (typeof ch.folderBasename === 'string' && CONTROL_CHAR_RE.test(ch.folderBasename)) {
+      throw new Error('Tên thư mục chương không hợp lệ.');
+    }
     const fb = String(ch.folderBasename || '').trim();
     const chapterDir = fb
       ? path.join(mangaResolved, fb)
@@ -520,12 +647,20 @@ function collectAllChapterItems(opts) {
  * @returns {Promise<string[]>}
  */
 async function exportChaptersToEpub(opts) {
+  if (!opts || typeof opts !== 'object') {
+    throw new Error('Tham số xuất EPUB không hợp lệ.');
+  }
   if (opts.mode !== 'sizeSplit') {
     throw new Error('Chế độ xuất EPUB không hợp lệ (chỉ hỗ trợ sizeSplit).');
   }
 
-  const outputDir = String(opts.outputDir || '').trim();
-  if (!outputDir) throw new Error('Thiếu thư mục đích.');
+  if (typeof opts.outputDir !== 'string' || CONTROL_CHAR_RE.test(opts.outputDir) || !opts.outputDir.trim()) {
+    throw new Error('Thư mục đích không hợp lệ.');
+  }
+  const outputDir = opts.outputDir.trim();
+  if (isSymlinkSync(outputDir) || hasUnsafeParentDir(outputDir)) {
+    throw new Error('Thư mục đích không được là symlink.');
+  }
   const maxBytes = Number(opts.maxBytes);
   if (!Number.isFinite(maxBytes) || maxBytes < 1024) {
     throw new Error('Giới hạn dung lượng mỗi file không hợp lệ (tối thiểu 1 KB).');
@@ -539,7 +674,13 @@ async function exportChaptersToEpub(opts) {
   for (const item of allItems) {
     let st;
     try {
-      st = fs.statSync(item.full);
+      if (hasUnsafeParentDir(item.full)) {
+        throw new Error('Ảnh nguồn là symlink hoặc không phải tệp hợp lệ.');
+      }
+      st = fs.lstatSync(item.full);
+      if (st.isSymbolicLink() || !st.isFile()) {
+        throw new Error('Ảnh nguồn là symlink hoặc không phải tệp hợp lệ.');
+      }
     } catch (e) {
       throw new Error(`Không đọc được file: ${item.baseName} (${String(e?.message || e)})`);
     }

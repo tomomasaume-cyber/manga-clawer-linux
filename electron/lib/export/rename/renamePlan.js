@@ -29,14 +29,27 @@ const CATEGORY_PLANNERS = {
   cleanup: ({ entries }) => planDeleteDsStore({ entries }),
 };
 
-function buildRenamePlan({
-  entries = [],
-  category,
-  action,
-  params = {},
-  existsSync = fs.existsSync,
-} = {}) {
-  const planner_fn = CATEGORY_PLANNERS[category];
+const WINDOWS_RESERVED_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
+
+function isInvalidTargetName(name) {
+  if (!name || typeof name !== 'string') return true;
+  if (name === '.' || name === '..') return true;
+  if (/[\\/\x00]/.test(name)) return true;
+  return WINDOWS_RESERVED_RE.test(name);
+}
+
+function buildRenamePlan(opts = {}) {
+  const safeOpts = opts && typeof opts === 'object' ? opts : {};
+  const entries = Array.isArray(safeOpts.entries) ? safeOpts.entries : [];
+  const category = safeOpts.category;
+  const action = safeOpts.action;
+  const params = safeOpts.params && typeof safeOpts.params === 'object' ? safeOpts.params : {};
+  const existsSync = typeof safeOpts.existsSync === 'function' ? safeOpts.existsSync : fs.existsSync;
+
+  const planner_fn =
+    typeof category === 'string' && Object.prototype.hasOwnProperty.call(CATEGORY_PLANNERS, category)
+      ? CATEGORY_PLANNERS[category]
+      : null;
   if (!planner_fn) {
     return {
       ok: false,
@@ -50,7 +63,7 @@ function buildRenamePlan({
   // .DS_Store is only actionable in cleanup; exclude it from every other category.
   const working_entries = category === 'cleanup'
     ? entries
-    : entries.filter((entry_value) => entry_value.name !== '.DS_Store');
+    : entries.filter((entry_value) => entry_value && entry_value.name !== '.DS_Store');
 
   let planned_ops;
   try {
@@ -108,7 +121,12 @@ function buildRenamePlan({
     const collision_key = buildCollisionKey(op_value);
     let block_reason = null;
 
-    if ((target_counts.get(collision_key) || 0) > 1) {
+    if (
+      isInvalidTargetName(target_name) ||
+      path.dirname(path.resolve(op_value.toAbs)) !== path.dirname(path.resolve(op_value.fromAbs))
+    ) {
+      block_reason = 'invalid target name';
+    } else if ((target_counts.get(collision_key) || 0) > 1) {
       block_reason = 'duplicate target';
     } else if (hasStayingNameConflict(staying_names_by_parent.get(parent_key) || [], target_name)) {
       block_reason = 'target name occupied';

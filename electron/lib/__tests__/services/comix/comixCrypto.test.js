@@ -73,7 +73,7 @@ describe('comixCrypto', () => {
       );
       expect(signed_url).toContain('https://comix.to/api/v1/manga/9058/chapters?');
       expect(signed_url).toContain(`_=${encodeURIComponent(expected_token)}`);
-      expect(expected_token).toBe('4s8.ABJnL_NqqpdFdtaL');
+      expect(expected_token).toBe('fnu.bqw5s8rTQtYMqj0q');
     });
   });
 
@@ -110,7 +110,7 @@ describe('comixCrypto', () => {
 
   describe('signComixApiPath', () => {
     test('signs /chapters/{id} like the live site', () => {
-      expect(signComixApiPath('/chapters/10805545')).toBe('4s8.oSDdrjKzTeDVav2-');
+      expect(signComixApiPath('/chapters/10805545')).toBe('fnu.p5-alkqM_b0XOXGG');
     });
   });
 

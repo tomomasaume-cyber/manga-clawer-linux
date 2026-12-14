@@ -2,6 +2,11 @@
  * CMS template profiles and heuristics derived from active built-in connectors.
  */
 
+const MAX_PUBLIC_URL_LENGTH = 4096;
+const MAX_TS_READER_HTML_CHARS = 5 * 1024 * 1024;
+const MAX_TS_READER_JSON_CHARS = 1024 * 1024;
+const MAX_TS_READER_IMAGES = 1000;
+
 const IMAGE_ATTR_PRIORITY = [
   'data-lazy-src',
   'data-original-src',
@@ -233,17 +238,18 @@ function detectCmsTemplate($, html) {
  * @returns {string[]}
  */
 function extractTsReaderImages(html) {
-  const src = String(html || '');
+  const src = String(html || '').slice(0, MAX_TS_READER_HTML_CHARS);
   const marker = /ts_reader\.run\s*\(\s*(\{)/i.exec(src);
   if (!marker) return [];
 
   const startIdx = marker.index + marker[0].length - 1;
+  const maxEnd = Math.min(src.length, startIdx + MAX_TS_READER_JSON_CHARS);
   let depth = 0;
   let inString = false;
   let escaped = false;
   let endIdx = -1;
 
-  for (let i = startIdx; i < src.length; i += 1) {
+  for (let i = startIdx; i < maxEnd; i += 1) {
     const ch = src[i];
     if (inString) {
       if (escaped) {
@@ -274,9 +280,15 @@ function extractTsReaderImages(html) {
     const sources = Array.isArray(parsed?.sources) ? parsed.sources : [];
     for (const s of sources) {
       if (Array.isArray(s?.images) && s.images.length > 0) {
-        return s.images
-          .map((u) => String(u || '').trim())
-          .filter(Boolean);
+        const cleanImages = [];
+        for (const u of s.images) {
+          const val = String(u || '').trim();
+          if (!val || /[\u0000-\u001f\u007f]/.test(val)) continue;
+          if (/^(?:javascript|data|file|vbscript):/i.test(val)) continue;
+          cleanImages.push(val);
+          if (cleanImages.length >= MAX_TS_READER_IMAGES) break;
+        }
+        return cleanImages;
       }
     }
   } catch {
@@ -347,16 +359,24 @@ function pickAttrSrc($el) {
  * @returns {{ ok: boolean, parsed?: URL, error?: string }}
  */
 function validatePublicHttpUrl(rawUrl) {
+  if (typeof rawUrl !== 'string') {
+    return { ok: false, error: 'URL không hợp lệ.' };
+  }
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > MAX_PUBLIC_URL_LENGTH || /[\u0000-\u001f\u007f]/.test(trimmed)) {
+    return { ok: false, error: 'URL không hợp lệ.' };
+  }
   let parsed;
   try {
-    parsed = new URL(String(rawUrl || '').trim());
+    parsed = new URL(trimmed);
   } catch {
     return { ok: false, error: 'URL không hợp lệ.' };
   }
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
     return { ok: false, error: 'Chỉ hỗ trợ URL HTTP/HTTPS.' };
   }
-  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  const rawHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  const host = rawHost.split('%')[0];
   if (!host) {
     return { ok: false, error: 'Host không hợp lệ.' };
   }
@@ -364,19 +384,27 @@ function validatePublicHttpUrl(rawUrl) {
     host === 'localhost' ||
     host.endsWith('.localhost') ||
     host.endsWith('.local') ||
-    host.endsWith('.internal') ||
-    host === '::' ||
-    host === '::1' ||
-    host.startsWith('fe80:') ||
-    host.startsWith('fc') ||
-    host.startsWith('fd')
+    host.endsWith('.internal')
   ) {
     return { ok: false, error: 'Không cho phép truy cập địa chỉ nội bộ hoặc loopback.' };
+  }
+  if (host.includes(':')) {
+    if (
+      host === '::' ||
+      host === '::1' ||
+      /^(?:0{1,4}:){7}0{0,3}[01]$/.test(host) ||
+      /^fe[89ab][0-9a-f]:/i.test(host) ||
+      /^f[cd][0-9a-f]{2}:/i.test(host) ||
+      /^::ffff:/i.test(host) ||
+      /^(?:0{1,4}:){5}ffff:/i.test(host)
+    ) {
+      return { ok: false, error: 'Không cho phép truy cập địa chỉ IPv6 nội bộ hoặc loopback.' };
+    }
   }
   const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
   if (ipv4Match) {
     const octets = ipv4Match.slice(1).map((n) => parseInt(n, 10));
-    const [a, b] = octets;
+    const [a, b, c] = octets;
     if (
       octets.some((n) => n < 0 || n > 255) ||
       a === 0 ||
@@ -385,19 +413,37 @@ function validatePublicHttpUrl(rawUrl) {
       (a === 169 && b === 254) ||
       (a === 172 && b >= 16 && b <= 31) ||
       (a === 192 && b === 168) ||
-      (a === 100 && b >= 64 && b <= 127)
+      (a === 100 && b >= 64 && b <= 127) ||
+      (a === 198 && (b === 18 || b === 19)) ||
+      (a === 192 && b === 0 && (c === 0 || c === 2)) ||
+      (a === 198 && b === 51 && c === 100) ||
+      (a === 203 && b === 0 && c === 113) ||
+      a >= 224
     ) {
       return { ok: false, error: 'Không cho phép truy cập địa chỉ IP nội bộ hoặc private.' };
     }
   }
-  // Block mapped IPv4 in IPv6 like ::ffff:127.0.0.1 and numeric decimal/hex IP literals
-  if (/^::ffff:/i.test(host) || /^\d+$/.test(host) || /^0x[0-9a-f]+$/i.test(host)) {
+  // Block numeric decimal/hex IP literals
+  if (/^\d+$/.test(host) || /^0x[0-9a-f]+$/i.test(host)) {
     return { ok: false, error: 'Địa chỉ host không được phép.' };
   }
   return { ok: true, parsed };
 }
 
+function resolveHttpCandidate(href, baseUrl) {
+  try {
+    const u = new URL(href, baseUrl);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+    return u.href;
+  } catch {
+    return '';
+  }
+}
+
 function detectLatestUpdatesFromHtml($, baseUrl, matchedTemplate) {
+  if (typeof $ !== 'function') {
+    return { detected: false, sampleCount: 0, sampleItems: [] };
+  }
   const candidates = [];
   if (matchedTemplate?.latestUpdates) {
     candidates.push(matchedTemplate.latestUpdates);
@@ -416,12 +462,7 @@ function detectLatestUpdatesFromHtml($, baseUrl, matchedTemplate) {
       const $link = $card.find(cfg.linkSelector).first();
       const href = ($link.attr('href') || '').trim();
       if (!href) return;
-      let mangaUrl;
-      try {
-        mangaUrl = new URL(href, baseUrl).href;
-      } catch {
-        return;
-      }
+      const mangaUrl = resolveHttpCandidate(href, baseUrl);
       if (!mangaUrl || seen.has(mangaUrl)) return;
       const $titleEl = cfg.titleSelector ? $card.find(cfg.titleSelector).first() : $link;
       const trimmedTitleText = ($titleEl.text() || '').trim().replace(/\s+/g, ' ');
@@ -435,11 +476,7 @@ function detectLatestUpdatesFromHtml($, baseUrl, matchedTemplate) {
         if ($img.length) {
           const raw = pickAttrSrc($img);
           if (raw && !/^data:/i.test(raw)) {
-            try {
-              coverUrl = new URL(raw, baseUrl).href;
-            } catch {
-              /* ignore */
-            }
+            coverUrl = resolveHttpCandidate(raw, baseUrl);
           }
         }
       }
@@ -480,4 +517,6 @@ module.exports = {
   detectLatestUpdatesFromHtml,
   pickAttrSrc,
   validatePublicHttpUrl,
+  MAX_PUBLIC_URL_LENGTH,
+  MAX_TS_READER_IMAGES,
 };

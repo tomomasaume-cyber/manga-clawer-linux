@@ -570,6 +570,390 @@ function formatComixChapterProgress(payload) {
 }
 
 /**
+ * Discover live API service objects inside an obfuscated Vite `apicore` module
+ * using pure React Query key factories (`['manga', 'chapters', ...]` and
+ * `['chapters', 'detail', ...]`) rather than hardcoded minified export letters.
+ */
+function discoverComixApiClientsFromModule(mod) {
+  if (!mod || typeof mod !== 'object') return null;
+  let queryKeysRoot = null;
+  let chaptersMethod = '';
+  let mangaKeyMethods = [];
+  let chapterDetailMethod = '';
+
+  let modValues;
+  try {
+    modValues = Object.values(mod);
+  } catch {
+    return null;
+  }
+
+  for (const exp of modValues) {
+    if (!exp || typeof exp !== 'object' || Array.isArray(exp)) continue;
+    let catValues;
+    try {
+      catValues = Object.values(exp);
+    } catch {
+      continue;
+    }
+    if (!catValues.length) continue;
+    let foundManga = null;
+    let foundChapter = null;
+    for (const cat of catValues) {
+      if (!cat || typeof cat !== 'object' || Array.isArray(cat)) continue;
+      let fnNames;
+      try {
+        fnNames = Object.keys(cat).filter((k) => typeof cat[k] === 'function');
+      } catch {
+        continue;
+      }
+      for (const fnName of fnNames) {
+        try {
+          const probe = cat[fnName]('9058', {});
+          if (Array.isArray(probe) && probe[0] === 'manga' && probe[1] === 'chapters') {
+            foundManga = { fnName, fnNames };
+          } else if (Array.isArray(probe) && probe[0] === 'chapters' && probe[1] === 'detail') {
+            foundChapter = { fnName };
+          }
+        } catch {
+          // ignore query-key factory probe errors
+        }
+      }
+    }
+    if (foundManga || foundChapter) {
+      queryKeysRoot = exp;
+      if (foundManga) {
+        chaptersMethod = foundManga.fnName;
+        mangaKeyMethods = foundManga.fnNames;
+      }
+      if (foundChapter) {
+        chapterDetailMethod = foundChapter.fnName;
+      }
+      if (chaptersMethod && chapterDetailMethod) break;
+    }
+  }
+
+  if (!chaptersMethod && !chapterDetailMethod) return null;
+
+  const skip = new Set();
+  if (queryKeysRoot) {
+    skip.add(queryKeysRoot);
+    try {
+      for (const sub of Object.values(queryKeysRoot)) skip.add(sub);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  let chaptersClient = null;
+  let bestMangaScore = 0;
+  let chapterDetailClient = null;
+  let bestChapterScore = Infinity;
+
+  for (const exp of modValues) {
+    if (!exp || typeof exp !== 'object' || Array.isArray(exp) || skip.has(exp)) continue;
+    try {
+      if (chaptersMethod && typeof exp[chaptersMethod] === 'function') {
+        const score = mangaKeyMethods.filter((k) => typeof exp[k] === 'function').length;
+        if (score > bestMangaScore) {
+          bestMangaScore = score;
+          chaptersClient = exp;
+        }
+      }
+      if (chapterDetailMethod && typeof exp[chapterDetailMethod] === 'function') {
+        const hasChaptersMethod =
+          chaptersMethod && typeof exp[chaptersMethod] === 'function';
+        const mangaOverlap = mangaKeyMethods.filter((k) => typeof exp[k] === 'function').length;
+        const score = (hasChaptersMethod ? 1000 : 0) + mangaOverlap;
+        if (score < bestChapterScore) {
+          bestChapterScore = score;
+          chapterDetailClient = exp;
+        }
+      }
+    } catch {
+      /* ignore getter errors */
+    }
+  }
+
+  if (!chaptersClient && !chapterDetailClient) return null;
+  return {
+    chaptersClient,
+    chaptersMethod,
+    chapterDetailClient,
+    chapterDetailMethod,
+  };
+}
+
+/**
+ * Normalize both standard `{ items, meta }` and Vite-mangled `ul(..., ln)`
+ * responses returned by `comix.to` live `apicore` chapter list methods.
+ */
+function normalizeComixChaptersApiResponse(raw, requestedPage = 1, requestedLimit = 100) {
+  const pageNum = Number(requestedPage) > 0 ? Math.floor(Number(requestedPage)) : 1;
+  const limitNum = Number(requestedLimit) > 0 ? Math.floor(Number(requestedLimit)) : 100;
+  if (!raw || typeof raw !== 'object') {
+    return { items: [], meta: { page: pageNum, lastPage: 1, hasNext: false, total: 0 } };
+  }
+
+  if (Array.isArray(raw.items)) {
+    const existingMeta = raw.meta && typeof raw.meta === 'object' ? raw.meta : null;
+    return {
+      items: raw.items,
+      meta: existingMeta || {
+        page: pageNum,
+        lastPage: 1,
+        hasNext: false,
+        total: raw.items.length,
+      },
+    };
+  }
+
+  const values = Object.values(raw);
+  const arrayCandidates = values.filter((v) => Array.isArray(v));
+  let itemsArr = arrayCandidates.find((arr) =>
+    arr.some(
+      (item) =>
+        item &&
+        typeof item === 'object' &&
+        Object.values(item).some((f) => typeof f === 'string' && /\/title\/[^/]+\/\d+/i.test(f)),
+    ),
+  );
+  if (!itemsArr) itemsArr = arrayCandidates[0] || [];
+
+  const metaObj =
+    values.find((v) => v && typeof v === 'object' && !Array.isArray(v)) || {};
+
+  const extractHref = (entry) => {
+    if (!entry || typeof entry !== 'object') return '';
+    if (typeof entry.url === 'string' && entry.url.trim()) return entry.url.trim();
+    const vals = Object.values(entry).filter((v) => typeof v === 'string');
+    return (
+      vals.find((s) => /^(?:https?:\/\/[^/]+)?\/title\/[^/]+\/\d+/i.test(s.trim())) ||
+      vals.find((s) => /^(?:https?:\/\/[^/]+)?\/title\/[^/]+\/[^/]+/i.test(s.trim())) ||
+      ''
+    ).trim();
+  };
+
+  const extractNumberFromHref = (href) => {
+    const m = String(href || '').match(/-chapter-(\d+(?:[.-]\d+)?)(?:[/?#]|$)/i);
+    if (!m) return null;
+    const normalized = m[1].replace(/-/g, '.');
+    const parsed = Number(normalized);
+    return Number.isFinite(parsed) ? parsed : null;
+  };
+
+  const numKeyVotes = new Map();
+  for (const entry of itemsArr) {
+    if (!entry || typeof entry !== 'object') continue;
+    const parsedFromHref = extractNumberFromHref(extractHref(entry));
+    if (parsedFromHref === null) continue;
+    for (const [k, v] of Object.entries(entry)) {
+      if (typeof v === 'number' && Number.isFinite(v) && v === parsedFromHref) {
+        numKeyVotes.set(k, (numKeyVotes.get(k) || 0) + 1);
+      }
+    }
+  }
+  let numKey = '';
+  let bestVotes = 0;
+  for (const [k, count] of numKeyVotes.entries()) {
+    if (count > bestVotes) {
+      bestVotes = count;
+      numKey = k;
+    }
+  }
+
+  let groupNameKey = '';
+  for (const entry of itemsArr) {
+    if (!entry || typeof entry !== 'object') continue;
+    for (const val of Object.values(entry)) {
+      if (!val || typeof val !== 'object' || Array.isArray(val)) continue;
+      const strEntries = Object.entries(val).filter(
+        ([, sv]) => typeof sv === 'string' && sv.trim().length > 0,
+      );
+      const hasUsersUrl = strEntries.some(([, sv]) => /^\/users\//i.test(sv.trim()));
+      if (!hasUsersUrl && strEntries.length > 0) {
+        groupNameKey = strEntries[0][0];
+        break;
+      }
+    }
+    if (groupNameKey) break;
+  }
+
+  const items = [];
+  for (const entry of itemsArr) {
+    if (!entry || typeof entry !== 'object') continue;
+    const href = extractHref(entry);
+    if (!href) continue;
+
+    let chapterNum = null;
+    if (entry.number != null) {
+      chapterNum = entry.number;
+    } else if (numKey && entry[numKey] != null) {
+      chapterNum = entry[numKey];
+    } else {
+      const fromHref = extractNumberFromHref(href);
+      if (fromHref !== null) chapterNum = fromHref;
+    }
+
+    let groupName = '';
+    let creatorName = '';
+    let isOfficial = entry.isOfficial === true;
+    for (const val of Object.values(entry)) {
+      if (typeof val === 'boolean' && val === true) {
+        isOfficial = true;
+        continue;
+      }
+      if (!val || typeof val !== 'object' || Array.isArray(val)) continue;
+      const strEntries = Object.entries(val).filter(
+        ([, sv]) => typeof sv === 'string' && sv.trim().length > 0,
+      );
+      if (!strEntries.length) continue;
+      const hasUsersUrl = strEntries.some(([, sv]) => /^\/users\//i.test(sv.trim()));
+      if (hasUsersUrl) {
+        if (!creatorName) {
+          const picked =
+            (groupNameKey && typeof val[groupNameKey] === 'string' && val[groupNameKey]) ||
+            strEntries.find(
+              ([, sv]) => !/^\/users\//i.test(sv.trim()) && !/^https?:\/\//i.test(sv.trim()),
+            )?.[1] ||
+            '';
+          creatorName = String(picked || '').trim();
+        }
+      } else if (!groupName) {
+        const picked =
+          (groupNameKey && typeof val[groupNameKey] === 'string' && val[groupNameKey]) ||
+          strEntries[0][1];
+        groupName = String(picked || '').trim();
+      }
+    }
+
+    items.push({
+      url: href,
+      number: chapterNum != null ? chapterNum : '',
+      group: groupName ? { name: groupName } : null,
+      creator: !groupName && creatorName ? { name: creatorName } : null,
+      isOfficial,
+    });
+  }
+
+  let meta;
+  if (
+    Number.isFinite(Number(metaObj.lastPage)) &&
+    typeof metaObj.hasNext === 'boolean'
+  ) {
+    meta = metaObj;
+  } else {
+    const nums = Object.values(metaObj).filter(
+      (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0,
+    );
+    const totalNum = nums.length ? Math.max(...nums) : items.length;
+    if (items.length === 0) {
+      meta = { page: pageNum, lastPage: pageNum, hasNext: false, total: totalNum };
+    } else if (pageNum === 1 && totalNum > items.length) {
+      const lastPage = Math.max(1, Math.ceil(totalNum / items.length));
+      meta = { page: pageNum, lastPage, hasNext: pageNum < lastPage, total: totalNum };
+    } else {
+      const lastPage =
+        items.length < limitNum
+          ? pageNum
+          : Math.max(pageNum, Math.ceil(totalNum / limitNum));
+      meta = { page: pageNum, lastPage, hasNext: pageNum < lastPage, total: totalNum };
+    }
+  }
+
+  return { items, meta };
+}
+
+/**
+ * Resolve live semantic (`apicore`) and legacy (`.get(`) API clients from
+ * loaded `/assets/build/*.js` page chunks, prioritizing `apicore` modules.
+ * @param {Function} discoverFn
+ * @param {Function} importChunk
+ * @returns {Promise<{semantic: object|null, legacyGet: Function|null}>}
+ */
+async function resolveComixInPageClients(discoverFn, importChunk) {
+  const inspectLegacyModule = (mod) => {
+    for (const val of Object.values(mod || {})) {
+      if (!val || typeof val !== 'object') continue;
+      for (const fn of Object.values(val)) {
+        if (typeof fn === 'function' && String(fn).includes('.get(')) {
+          return fn;
+        }
+      }
+    }
+    return null;
+  };
+
+  const chunkUrls = [];
+  const seenUrls = new Set();
+  const addChunkUrl = (rawUrl) => {
+    if (!rawUrl || seenUrls.has(rawUrl)) return;
+    const clean = String(rawUrl).split(/[?#]/)[0];
+    if (
+      !clean.includes('/assets/build/') ||
+      !clean.endsWith('.js') ||
+      /\/(?:secure|main)-[^/]+\.js$/i.test(clean)
+    ) {
+      return;
+    }
+    seenUrls.add(rawUrl);
+    chunkUrls.push(rawUrl);
+  };
+
+  if (typeof performance !== 'undefined' && typeof performance.getEntriesByType === 'function') {
+    for (const entry of performance.getEntriesByType('resource')) {
+      addChunkUrl(entry && entry.name);
+    }
+  }
+
+  if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
+    const mainScript = Array.from(document.querySelectorAll('script[src]'))
+      .map((s) => s.src)
+      .find((src) => /\/assets\/build\/.*\/main-[^/]+\.js/i.test(String(src).split(/[?#]/)[0]) || (src.includes('/assets/build/') && src.includes('main-')));
+    if (mainScript && typeof fetch === 'function') {
+      const base = mainScript.slice(0, mainScript.lastIndexOf('/') + 1);
+      try {
+        const mainText = await (await fetch(mainScript)).text();
+        for (const match of mainText.matchAll(/["'](?:\.\/)?([^"']*apicore[^"']*\.js)["']/gi)) {
+          addChunkUrl(base + match[1]);
+        }
+        for (const match of mainText.matchAll(/["']\.\/([^"']+\.js)["']/g)) {
+          addChunkUrl(base + match[1]);
+        }
+      } catch {
+        // ignore main script fetch failure
+      }
+    }
+  }
+
+  chunkUrls.sort((a, b) => {
+    const aCore = a.includes('apicore') ? 0 : 1;
+    const bCore = b.includes('apicore') ? 0 : 1;
+    return aCore - bCore;
+  });
+
+  let semantic = null;
+  let legacyGet = null;
+  for (const chunkUrl of chunkUrls) {
+    try {
+      const mod = await importChunk(chunkUrl);
+      const foundSemantic = typeof discoverFn === 'function' ? discoverFn(mod) : null;
+      if (foundSemantic && (foundSemantic.chaptersClient || foundSemantic.chapterDetailClient)) {
+        semantic = foundSemantic;
+        break;
+      }
+      if (!legacyGet) {
+        legacyGet = inspectLegacyModule(mod);
+      }
+    } catch {
+      // ignore chunk import error
+    }
+  }
+
+  return { semantic, legacyGet };
+}
+
+/**
  * In-page script (runs in the comix.to page context) that scrapes the server-rendered
  * chapter list from the DOM and walks the paginator, letting the site's own JS fetch
  * each page (it carries the security token). Returns an array of { href, num, group }.
@@ -577,19 +961,18 @@ function formatComixChapterProgress(payload) {
  * comix.to renders chapters directly into `.mchap-list`.
  */
 const COMIX_SCRAPE_CHAPTERS_SCRIPT = `(async () => {
-  ${COMIX_CRYPTO_CORE_SRC}
-  const signComixApiPath = ${signComixApiPath.toString()};
-  const serializeComixQuery = ${serializeComixQuery.toString()};
-  const buildComixSignedApiUrl = ${buildComixSignedApiUrl.toString()};
-  const rewriteComixRequestHeader = ${rewriteComixRequestHeader.toString()};
+  const discoverComixApiClientsFromModule = ${discoverComixApiClientsFromModule.toString()};
+  const normalizeComixChaptersApiResponse = ${normalizeComixChaptersApiResponse.toString()};
+  const resolveComixInPageClients = ${resolveComixInPageClients.toString()};
   const collectComixChaptersViaInPageGet = ${collectComixChaptersViaInPageGet.toString()};
-  const originalSetRequestHeader = XMLHttpRequest.prototype.setRequestHeader;
-  XMLHttpRequest.prototype.setRequestHeader = function (headerName, headerValue) {
-    return originalSetRequestHeader.call(
-      this,
-      headerName,
-      rewriteComixRequestHeader(headerName, headerValue),
-    );
+  let fallbackAkCache = null;
+  const getFallbackAk = () => {
+    if (fallbackAkCache) return fallbackAkCache;
+    const globalThis = {};
+    const module = { exports: {} };
+    ${COMIX_CRYPTO_CORE_SRC}
+    fallbackAkCache = module.exports || globalThis.__comixAk || null;
+    return fallbackAkCache;
   };
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const reportProgress = (payload) => {
@@ -606,10 +989,40 @@ const COMIX_SCRAPE_CHAPTERS_SCRIPT = `(async () => {
   );
   if (captchaFramePresent()) reportCaptcha();
 
+  const buildSignedUrlForFallback = (endpoint, params, akHelper) => {
+    const cleanPath = ('/' + String(endpoint || '').replace(/^https?:\\/\\/[^/]+/i, '').replace(/^\\/api\\/v1/i, '').replace(/^\\/+/, ''));
+    const dangerous = new Set(['__proto__', 'constructor', 'prototype']);
+    const rawParts = [];
+    const encParts = [];
+    const pushParams = (prefix, val, depth, rawOut, encOut) => {
+      if (val == null || depth > 10) return;
+      if (Array.isArray(val)) {
+        val.forEach((item, idx) => pushParams(prefix + '[' + idx + ']', item, depth + 1, rawOut, encOut));
+      } else if (typeof val === 'object') {
+        for (const k of Object.keys(val).filter((key) => !dangerous.has(key)).sort()) {
+          pushParams(prefix ? prefix + '[' + k + ']' : k, val[k], depth + 1, rawOut, encOut);
+        }
+      } else {
+        rawOut.push(prefix + '=' + val);
+        encOut.push(encodeURIComponent(prefix) + '=' + encodeURIComponent(val));
+      }
+    };
+    const topKeys = Object.keys(params || {}).filter((k) => k !== '_' && !dangerous.has(k)).sort();
+    for (const k of topKeys) {
+      pushParams(k, params[k], 0, rawParts, encParts);
+    }
+    const signPath = rawParts.length ? cleanPath + '?' + rawParts.join('&') : cleanPath;
+    const signFn = akHelper && (typeof akHelper.ho === 'function' ? akHelper.ho : (typeof akHelper.lG === 'function' ? akHelper.lG : null));
+    if (!signFn) throw new Error('Comix signing helper unavailable');
+    const token = signFn(signPath);
+    encParts.push('_=' + encodeURIComponent(token));
+    return location.origin + '/api/v1' + cleanPath + '?' + encParts.join('&');
+  };
+
   const inPageSignedGet = async (endpoint, config) => {
-    const akHelper = window.__comixAk || (typeof __comixAk !== 'undefined' ? __comixAk : null);
+    const akHelper = (typeof window !== 'undefined' && window.__comixAk) || getFallbackAk();
     const params = config && config.params ? config.params : {};
-    const url = buildComixSignedApiUrl(endpoint, params, location.origin);
+    const url = buildSignedUrlForFallback(endpoint, params, akHelper);
     const res = await fetch(url, {
       credentials: 'include',
       headers: { Accept: 'application/json' },
@@ -626,58 +1039,23 @@ const COMIX_SCRAPE_CHAPTERS_SCRIPT = `(async () => {
   };
 
   const findInPageApiGet = async () => {
-    try {
-      if (typeof window.__comixAk !== 'undefined' || typeof __comixAk !== 'undefined') {
-        return inPageSignedGet;
-      }
-    } catch {
-      /* ignore */
+    const resolved = await resolveComixInPageClients(
+      discoverComixApiClientsFromModule,
+      (u) => import(u),
+    );
+    const semantic = resolved && resolved.semantic;
+    if (semantic && semantic.chaptersClient && semantic.chaptersMethod) {
+      const { chaptersClient, chaptersMethod } = semantic;
+      return async (endpoint, config) => {
+        const slugMatch = String(endpoint || '').match(/\\/manga\\/([^/]+)\\/chapters/i);
+        const slugKey = slugMatch ? slugMatch[1] : '';
+        if (!slugKey) throw new Error('Missing manga slug key');
+        const params = (config && config.params) || {};
+        const raw = await chaptersClient[chaptersMethod](slugKey, params);
+        return normalizeComixChaptersApiResponse(raw, params.page, params.limit);
+      };
     }
-    const inspectModule = (mod) => {
-      for (const val of Object.values(mod || {})) {
-        if (!val || typeof val !== 'object') continue;
-        for (const fn of Object.values(val)) {
-          if (typeof fn === 'function' && String(fn).includes('.get(')) {
-            return fn;
-          }
-        }
-      }
-      return null;
-    };
-    if (typeof performance !== 'undefined' && typeof performance.getEntriesByType === 'function') {
-      const loadedChunks = performance
-        .getEntriesByType('resource')
-        .map((r) => r.name)
-        .filter((u) => u.includes('/assets/build/') && u.endsWith('.js') && !u.includes('/secure-') && !u.includes('/main-'));
-      for (const chunkUrl of loadedChunks) {
-        try {
-          const found = inspectModule(await import(chunkUrl));
-          if (found) return found;
-        } catch {
-          // ignore chunk import error
-        }
-      }
-    }
-    const mainScript = Array.from(document.querySelectorAll('script[src]'))
-      .map((s) => s.src)
-      .find((src) => src.includes('/assets/build/') && src.includes('main-'));
-    if (!mainScript) return inPageSignedGet;
-    const base = mainScript.slice(0, mainScript.lastIndexOf('/') + 1);
-    try {
-      const mainText = await (await fetch(mainScript)).text();
-      const rels = Array.from(mainText.matchAll(/["']\\.\\/([^"']+\\.js)["']/g)).map((m) => m[1]);
-      for (const rel of rels) {
-        if (rel.startsWith('secure-')) continue;
-        try {
-          const found = inspectModule(await import(base + rel));
-          if (found) return found;
-        } catch {
-          // ignore chunk import error
-        }
-      }
-    } catch {
-      // ignore
-    }
+    if (resolved && resolved.legacyGet) return resolved.legacyGet;
     return inPageSignedGet;
   };
   const out = [];
@@ -704,7 +1082,7 @@ const COMIX_SCRAPE_CHAPTERS_SCRIPT = `(async () => {
   // The hidden window often never mounts .mchap-item. Do not block the API on it.
   scrape();
 
-  // Prefer the site's own signed API client (100 chapters/page, no untrusted DOM clicks).
+  // Prefer the site's own live API client (100 chapters/page, no untrusted DOM clicks).
   const captchaPoll = setInterval(() => {
     if (captchaFramePresent()) reportCaptcha();
   }, 500);
@@ -712,7 +1090,7 @@ const COMIX_SCRAPE_CHAPTERS_SCRIPT = `(async () => {
     reportProgress({ phase: 'lookup' });
     const inPageGet = await Promise.race([
       findInPageApiGet(),
-      sleep(8000).then(() => null),
+      sleep(15000).then(() => null),
     ]);
     if (inPageGet) {
       const apiCollected = await collectComixChaptersViaInPageGet(
@@ -723,6 +1101,17 @@ const COMIX_SCRAPE_CHAPTERS_SCRIPT = `(async () => {
       );
       if (apiCollected && Array.isArray(apiCollected.items) && apiCollected.items.length > 0) {
         return apiCollected;
+      }
+    }
+    if (inPageGet !== inPageSignedGet) {
+      const fallbackCollected = await collectComixChaptersViaInPageGet(
+        inPageSignedGet,
+        location.pathname,
+        location.search,
+        reportProgress,
+      );
+      if (fallbackCollected && Array.isArray(fallbackCollected.items) && fallbackCollected.items.length > 0) {
+        return fallbackCollected;
       }
     }
   } catch {
@@ -967,6 +1356,20 @@ async function fetchComixTitlePageViaBrowser(page_url, options = {}) {
           if (payload && payload.phase === 'captcha') captcha_reveal.onCaptcha();
           else if (payload && payload.phase === 'captcha-solved') captcha_reveal.markSolved();
           else captcha_reveal.cancel();
+          if (
+            payload &&
+            payload.phase === 'request' &&
+            Number(payload.page) >= 2 &&
+            win.webContents &&
+            typeof win.webContents.sendInputEvent === 'function'
+          ) {
+            try {
+              win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Shift' });
+              win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Shift' });
+            } catch {
+              /* ignore trusted input dispatch failure */
+            }
+          }
           if (!send_log) return;
           const line = formatComixChapterProgress(payload);
           if (line) send_log(line, 'info');
@@ -1042,6 +1445,8 @@ async function fetchComixImagesViaInPageApi(win, chapter_url) {
         const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         const targetChapterId = ${JSON.stringify(chapter_id || '')};
         const selectComixChapterDetailData = ${selectComixChapterDetailData.toString()};
+        const discoverComixApiClientsFromModule = ${discoverComixApiClientsFromModule.toString()};
+        const resolveComixInPageClients = ${resolveComixInPageClients.toString()};
         const reportCaptcha = () => {
           console.log('COMIX_CHAPTER_PROGRESS ' + JSON.stringify({ phase: 'captcha' }));
         };
@@ -1116,55 +1521,21 @@ async function fetchComixImagesViaInPageApi(win, chapter_url) {
           await sleep(250);
         }
         if (targetChapterId) {
-          const inspectModule = (mod) => {
-            for (const val of Object.values(mod || {})) {
-              if (!val || typeof val !== 'object') continue;
-              for (const fn of Object.values(val)) {
-                if (typeof fn === 'function' && String(fn).includes('.get(')) {
-                  return fn;
-                }
-              }
-            }
-            return null;
-          };
-          let inPageGet = null;
-          if (typeof performance !== 'undefined' && typeof performance.getEntriesByType === 'function') {
-            const loadedChunks = performance
-              .getEntriesByType('resource')
-              .map((r) => r.name)
-              .filter((u) => u.includes('/assets/build/') && u.endsWith('.js') && !u.includes('/secure-') && !u.includes('/main-'));
-            for (const chunkUrl of loadedChunks) {
-              try {
-                inPageGet = inspectModule(await import(chunkUrl));
-                if (inPageGet) break;
-              } catch {
-                // ignore chunk import error
-              }
-            }
-          }
-          if (!inPageGet) {
-            const mainScript = Array.from(document.querySelectorAll('script[src]'))
-              .map((s) => s.src)
-              .find((src) => src.includes('/assets/build/') && src.includes('main-'));
-            if (mainScript) {
-              const base = mainScript.slice(0, mainScript.lastIndexOf('/') + 1);
-              const mainText = await (await fetch(mainScript)).text();
-              const rels = Array.from(mainText.matchAll(/["']\\.\\/([^"']+\\.js)["']/g)).map((m) => m[1]);
-              for (const rel of rels) {
-                if (rel.startsWith('secure-')) continue;
-                try {
-                  inPageGet = inspectModule(await import(base + rel));
-                  if (inPageGet) break;
-                } catch {
-                  // ignore chunk import error
-                }
-              }
-            }
-          }
-          if (inPageGet) {
+          const resolved = await resolveComixInPageClients(
+            discoverComixApiClientsFromModule,
+            (u) => import(u),
+          );
+          const semantic = resolved && resolved.semantic;
+          const detailInvoker =
+            semantic && semantic.chapterDetailClient && semantic.chapterDetailMethod
+              ? () => semantic.chapterDetailClient[semantic.chapterDetailMethod](targetChapterId)
+              : resolved && resolved.legacyGet
+                ? () => resolved.legacyGet('/chapters/' + targetChapterId)
+                : null;
+          if (detailInvoker) {
             try {
               const detail = await Promise.race([
-                inPageGet('/chapters/' + targetChapterId),
+                detailInvoker(),
                 sleep(25000).then(() => { throw new Error('comix-chapter-timeout'); }),
               ]);
               if (detailHasImages(detail)) return detail;
@@ -1217,7 +1588,7 @@ async function fetchComixImagesViaInPageApi(win, chapter_url) {
   }
   if (!json) return { items: [], from_react_state: false };
   const is_encrypted =
-    payload.enc === '1' || (json && typeof json.e === 'string');
+    payload.enc === '1' || payload.enc === '2' || (json && typeof json.e === 'string');
   const unwrapped = unwrapComixEncryptedJson(json, is_encrypted);
   if (!unwrapped.ok) return { items: [], from_react_state: false };
   return {
@@ -1611,12 +1982,18 @@ class ComixService extends BaseConnectorService {
 
   async downloadChapter(payload, connector) {
     try {
+      if (typeof payload?.shouldAbort === 'function' && payload.shouldAbort()) {
+        return { ok: false, aborted: true };
+      }
       const warm_result = await warmComixChapterImageCache({
         chapterUrl: payload && payload.chapterUrl,
         prefetchChapterUrls: payload && payload.prefetchChapterUrls,
         shouldAbort: payload && payload.shouldAbort,
         loadImageList: (url) => this.loadComixChapterImageList(url),
       });
+      if (typeof payload?.shouldAbort === 'function' && payload.shouldAbort()) {
+        return { ok: false, aborted: true };
+      }
       if (
         warm_result.prefetched > 0 &&
         payload &&
@@ -1629,6 +2006,9 @@ class ComixService extends BaseConnectorService {
       }
       return await super.downloadChapter(payload, connector);
     } catch (err) {
+      if (typeof payload?.shouldAbort === 'function' && payload.shouldAbort()) {
+        return { ok: false, aborted: true };
+      }
       return {
         ok: false,
         error: err && err.message ? err.message : 'Không tải được trang chương.',
@@ -1832,6 +2212,9 @@ module.exports = {
   getComixImageFetchHeaders,
   rewriteComixRequestHeader,
   collectComixChaptersViaInPageGet,
+  discoverComixApiClientsFromModule,
+  normalizeComixChaptersApiResponse,
+  resolveComixInPageClients,
   formatComixChapterProgress,
   COMIX_SCRAPE_CHAPTERS_SCRIPT,
   resetComixSharedImageWindow,

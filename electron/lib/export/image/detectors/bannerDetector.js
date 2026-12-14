@@ -4,12 +4,17 @@
  * @returns {{ isBanner: boolean, aspectRatio: number, isDoubleSpread?: boolean, reasonCode?: 'aspect_ratio' | 'short_height' }}
  */
 function detectBanner(metadata) {
-  const { width = 0, height = 0 } = metadata || {};
-  if (!width || !height || width <= 0 || height <= 0) {
+  const raw = metadata || {};
+  const width = Number(raw.width);
+  const height = Number(raw.height);
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
     return { isBanner: false, aspectRatio: 0 };
   }
 
   const aspectRatio = Number((width / height).toFixed(2));
+  if (!Number.isFinite(aspectRatio) || aspectRatio <= 0) {
+    return { isBanner: false, aspectRatio: 0 };
+  }
 
   // 1. Whitelist standard & wide manga double spreads (1.18..1.75 with normal height >= 500px)
   if (aspectRatio >= 1.18 && aspectRatio <= 1.75 && height >= 500) {

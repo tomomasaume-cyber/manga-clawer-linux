@@ -12,6 +12,8 @@ const { registerImagePipelineIpc } = require('./imagePipeline');
 const { registerTranslateIpc } = require('./translate');
 const { registerWorkflowIpc } = require('./workflow');
 const { registerExtrasIpc } = require('./extras');
+const { registerGDriveIpc } = require('./gdrive');
+const { registerStoreIpc } = require('./store');
 
 function registerAllIpc(ipc_context) {
   if (!ipc_context) {
@@ -31,6 +33,8 @@ function registerAllIpc(ipc_context) {
   registerTranslateIpc(ipc_context);
   registerWorkflowIpc(ipc_context);
   registerExtrasIpc(ipc_context);
+  registerGDriveIpc(ipc_context);
+  registerStoreIpc(ipc_context);
 }
 
 module.exports = { registerAllIpc };

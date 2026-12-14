@@ -2,8 +2,60 @@
 
 const crypto = require('crypto');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
-const extract = require('extract-zip');
+const { extractCbzWithEncoding } = require('../extractCbzWithEncoding');
+
+const ALLOWED_COVER_MIME_RE = /^image\/(?:png|jpeg|jpg|webp|gif|avif|bmp)$/i;
+const MAX_SPINE_ITEM_BYTES = 20 * 1024 * 1024;
+const MAX_TEXT_EPUB_BYTES = 500 * 1024 * 1024;
+const MAX_COVER_BYTES = 10 * 1024 * 1024;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const DARWIN_SYSTEM_SYMLINK_PARENTS = new Set(['/var', '/tmp', '/etc']);
+
+function hasUnsafeParentDir(targetPath) {
+  let cur = path.dirname(path.resolve(targetPath));
+  while (true) {
+    if (!((process.platform === 'darwin' || os.type() === 'Darwin') && DARWIN_SYSTEM_SYMLINK_PARENTS.has(cur))) {
+      try {
+        const st = fs.lstatSync(cur);
+        if (st.isSymbolicLink() || !st.isDirectory()) return true;
+      } catch (err) {
+        if (!err || err.code !== 'ENOENT') return true;
+      }
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return false;
+}
+
+function hasControlChars(val) {
+  return typeof val === 'string' && CONTROL_CHAR_RE.test(val);
+}
+
+function isSymlinkSync(targetPath) {
+  try {
+    return fs.lstatSync(targetPath).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+function isUnsafeExistingDirSync(dirPath) {
+  try {
+    const st = fs.lstatSync(dirPath);
+    return st.isSymbolicLink() || !st.isDirectory();
+  } catch (err) {
+    return !err || err.code !== 'ENOENT';
+  }
+}
+
+function sanitizeCoverMime(mime) {
+  const normalized = String(mime || '').trim().toLowerCase();
+  return ALLOWED_COVER_MIME_RE.test(normalized) ? normalized : 'image/jpeg';
+}
 
 function hash16(input) {
   return crypto.createHash('sha1').update(String(input)).digest('hex').slice(0, 16);
@@ -16,30 +68,59 @@ function hash16(input) {
  * @param {{ tempRoot: string }} opts
  * @returns {Promise<{ ok: boolean, title?: string, chapters?: Array<{id: string, title: string, href: string}>, coverDataUrl?: string|null, extractDir?: string, error?: string }>}
  */
-async function loadTextEpubFromFilePath(absolutePath, { tempRoot }) {
-  const resolved = path.resolve(String(absolutePath || '').trim());
+async function loadTextEpubFromFilePath(absolutePath, opts = {}) {
+  if (typeof absolutePath !== 'string' || hasControlChars(absolutePath) || !absolutePath.trim()) {
+    return { ok: false, error: 'EPUB path is empty.' };
+  }
+  const rawPath = absolutePath.trim();
+  const safeOpts = opts && typeof opts === 'object' ? opts : {};
+  if (typeof safeOpts.tempRoot !== 'string' || hasControlChars(safeOpts.tempRoot) || !safeOpts.tempRoot.trim()) {
+    return { ok: false, error: 'Missing tempRoot.' };
+  }
+  const tempRoot = path.resolve(safeOpts.tempRoot.trim());
+  if (hasUnsafeParentDir(tempRoot) || isUnsafeExistingDirSync(tempRoot)) {
+    return { ok: false, error: 'Invalid tempRoot.' };
+  }
+  const resolved = path.resolve(rawPath);
   const baseName = path.basename(resolved);
+  if (hasUnsafeParentDir(resolved)) {
+    return { ok: false, error: `${baseName}: Refusing EPUB inside symlinked directory.` };
+  }
 
-  // Validate file exists and is a file
+  // Validate file exists and is a regular file
   let st;
   try {
-    st = fs.statSync(resolved);
+    st = fs.lstatSync(resolved);
   } catch {
     return { ok: false, error: `${baseName}: File not found.` };
   }
 
-  if (!st.isFile()) {
+  if (st.isSymbolicLink()) {
+    return { ok: false, error: `${baseName}: Refusing symlink file.` };
+  }
+  if (!st.isFile() || st.size > MAX_TEXT_EPUB_BYTES) {
     return { ok: false, error: `${baseName}: Not a file.` };
   }
 
-  const outDir = path.join(String(tempRoot || '').trim(), `${Date.now()}-${hash16(resolved)}`);
+  const outDir = path.join(tempRoot, `${Date.now()}-${hash16(resolved)}-${crypto.randomBytes(4).toString('hex')}`);
 
-  // Extract EPUB (ZIP) to temp dir
+  // Extract EPUB (ZIP) to temp dir using hardened extractor (blocks ZipSlip & symlink escape)
   try {
+    if (hasUnsafeParentDir(outDir)) {
+      throw new Error('Invalid tempRoot.');
+    }
     await fs.promises.mkdir(outDir, { recursive: true });
-    await extract(resolved, { dir: outDir });
+    const outStat = fs.lstatSync(outDir);
+    if (hasUnsafeParentDir(outDir) || outStat.isSymbolicLink() || !outStat.isDirectory()) {
+      throw new Error('Invalid tempRoot.');
+    }
+    await extractCbzWithEncoding(resolved, outDir);
   } catch (e) {
-    try { await fs.promises.rm(outDir, { recursive: true, force: true }); } catch { /* */ }
+    try {
+      if (!hasUnsafeParentDir(outDir) && !isSymlinkSync(outDir)) {
+        await fs.promises.rm(outDir, { recursive: true, force: true });
+      }
+    } catch { /* */ }
     return { ok: false, error: `${baseName}: ${e.message || 'Failed to extract EPUB.'}` };
   }
 
@@ -110,8 +191,8 @@ async function loadTextEpubFromFilePath(absolutePath, { tempRoot }) {
       // getImageAsync returns [buffer, mimeType] (multiArgs: true)
       const coverBuffer = result[0];
       const mimeType = result[1];
-      if (coverBuffer && coverBuffer.length > 0) {
-        const mime = mimeType || 'image/jpeg';
+      if (coverBuffer && coverBuffer.length > 0 && coverBuffer.length <= MAX_COVER_BYTES) {
+        const mime = sanitizeCoverMime(mimeType);
         coverDataUrl = `data:${mime};base64,${coverBuffer.toString('base64')}`;
       }
     }
@@ -133,6 +214,22 @@ async function loadTextEpubFromFilePath(absolutePath, { tempRoot }) {
   };
 }
 
+function isPathStrictlyInside(rootRealDir, targetPath) {
+  try {
+    const lexicalRel = path.relative(rootRealDir, path.resolve(targetPath));
+    if (!lexicalRel || lexicalRel === '..' || lexicalRel.startsWith(`..${path.sep}`) || path.isAbsolute(lexicalRel)) {
+      return false;
+    }
+    const st = fs.lstatSync(targetPath);
+    if (st.isSymbolicLink()) return false;
+    const realTarget = fs.realpathSync(targetPath);
+    const realRel = path.relative(rootRealDir, realTarget);
+    return Boolean(realRel) && realRel !== '..' && !realRel.startsWith(`..${path.sep}`) && !path.isAbsolute(realRel);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Read a single spine item's XHTML content from the extracted temp dir.
  *
@@ -140,21 +237,44 @@ async function loadTextEpubFromFilePath(absolutePath, { tempRoot }) {
  * @param {string} spineItemHref  — href as stored in chapters[].href (relative to OPF dir, already resolved by epub2)
  * @returns {Promise<{ ok: boolean, html?: string, error?: string }>}
  */
-async function readSpineItem(extractDir, spineItemHref) {
-  if (!extractDir || !spineItemHref) {
+async function readSpineItem(extractDir, spineItemHref, opts = {}) {
+  if (!extractDir || typeof extractDir !== 'string' || !spineItemHref || typeof spineItemHref !== 'string') {
+    return { ok: false, error: `Spine item not found: ${spineItemHref}` };
+  }
+  if (hasControlChars(extractDir) || hasControlChars(spineItemHref) || isSymlinkSync(extractDir) || hasUnsafeParentDir(extractDir)) {
+    return { ok: false, error: `Spine item not found: ${spineItemHref}` };
+  }
+  const safeOpts = opts && typeof opts === 'object' ? opts : {};
+  const rawMax = Number(safeOpts.maxBytes);
+  const maxBytes = Number.isFinite(rawMax) && rawMax > 0 ? Math.floor(rawMax) : MAX_SPINE_ITEM_BYTES;
+
+  const normalizedHref = spineItemHref.trim().replace(/\\/g, '/');
+  if (
+    !normalizedHref
+    || normalizedHref.startsWith('/')
+    || /^[a-zA-Z]:\//.test(normalizedHref)
+    || normalizedHref.split('/').some((seg) => seg === '..')
+  ) {
+    return { ok: false, error: `Spine item not found: ${spineItemHref}` };
+  }
+
+  let rootRealDir;
+  try {
+    rootRealDir = fs.realpathSync(extractDir);
+  } catch {
     return { ok: false, error: `Spine item not found: ${spineItemHref}` };
   }
 
   // epub2 stores hrefs relative to the OPF file's directory, already joined with the path prefix.
   // The extracted ZIP preserves the same directory structure.
-  // Try the href directly under extractDir first, then search by basename.
+  // Try the href directly under rootRealDir first, then search by basename.
   const candidates = [
-    path.join(extractDir, spineItemHref),
+    path.resolve(rootRealDir, normalizedHref),
   ];
 
   // Also search recursively by basename as a fallback
-  const basename = path.basename(spineItemHref);
-  const found = findFileInDir(extractDir, basename);
+  const basename = path.posix.basename(normalizedHref);
+  const found = findFileInDir(rootRealDir, basename);
   for (const f of found) {
     if (!candidates.includes(f)) candidates.push(f);
   }
@@ -162,8 +282,12 @@ async function readSpineItem(extractDir, spineItemHref) {
   let filePath = null;
   for (const candidate of candidates) {
     try {
-      const s = fs.statSync(candidate);
-      if (s.isFile()) {
+      if (!isPathStrictlyInside(rootRealDir, candidate) || hasUnsafeParentDir(candidate)) continue;
+      const s = fs.lstatSync(candidate);
+      if (!s.isSymbolicLink() && s.isFile()) {
+        if (s.size > maxBytes) {
+          return { ok: false, error: 'Spine item exceeds max allowed size' };
+        }
         filePath = candidate;
         break;
       }
@@ -190,7 +314,18 @@ async function readSpineItem(extractDir, spineItemHref) {
  * @param {string} basename
  * @returns {string[]}
  */
-function findFileInDir(dir, basename) {
+function findFileInDir(dir, basename, depth = 0) {
+  if (depth > 15) return [];
+  if (
+    !basename
+    || basename === '.'
+    || basename === '..'
+    || basename.includes('/')
+    || basename.includes('\\')
+    || CONTROL_CHAR_RE.test(basename)
+  ) {
+    return [];
+  }
   const results = [];
   let entries;
   try {
@@ -202,14 +337,20 @@ function findFileInDir(dir, basename) {
     if (name.startsWith('.')) continue;
     const full = path.join(dir, name);
     let st;
-    try { st = fs.statSync(full); } catch { continue; }
+    try { st = fs.lstatSync(full); } catch { continue; }
+    if (st.isSymbolicLink()) continue;
     if (st.isFile() && name === basename) {
       results.push(full);
     } else if (st.isDirectory()) {
-      results.push(...findFileInDir(full, basename));
+      results.push(...findFileInDir(full, basename, depth + 1));
     }
   }
   return results;
 }
 
-module.exports = { loadTextEpubFromFilePath, readSpineItem };
+module.exports = {
+  loadTextEpubFromFilePath,
+  readSpineItem,
+  sanitizeCoverMime,
+  MAX_SPINE_ITEM_BYTES,
+};

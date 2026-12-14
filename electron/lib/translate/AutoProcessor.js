@@ -9,11 +9,55 @@
  * 5. Xuất ảnh đã dịch trực tiếp vào thư mục đầu ra.
  * 6. Tính toán ETA và phát progress real-time qua IPC tới UI.
  */
+'use strict';
+
+const crypto = require('crypto');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const logger = require('../shared/logger');
 
+const DARWIN_SYSTEM_SYMLINK_PARENTS = new Set(['/var', '/tmp', '/etc']);
+
+function hasUnsafeParentDir(targetPath) {
+  let cur = path.dirname(path.resolve(targetPath));
+  while (true) {
+    if (!((process.platform === 'darwin' || os.type() === 'Darwin') && DARWIN_SYSTEM_SYMLINK_PARENTS.has(cur))) {
+      try {
+        const st = fs.lstatSync(cur);
+        if (st.isSymbolicLink() || !st.isDirectory()) return true;
+      } catch (err) {
+        if (!err || err.code !== 'ENOENT') return true;
+      }
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return false;
+}
+
+function isContainedRel(rel) {
+  return Boolean(rel) && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
 const IMAGE_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.bmp']);
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const MAX_PATH_LENGTH = 4096;
+const MAX_SCAN_FILES = 20000;
+const MAX_IMAGE_BYTES = 50 * 1024 * 1024;
+
+function hasControlChars(raw) {
+  return typeof raw === 'string' && CONTROL_CHAR_RE.test(raw);
+}
+
+function isSymlinkOnDisk(targetPath) {
+  try {
+    return fs.lstatSync(targetPath).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
 
 class AutoProcessor {
   /**
@@ -43,18 +87,45 @@ class AutoProcessor {
    */
   static scanImagesRecursive(dirPath) {
     const images = [];
-    if (!fs.existsSync(dirPath)) return images;
+    if (!dirPath || typeof dirPath !== 'string' || hasControlChars(dirPath) || dirPath.trim().length > MAX_PATH_LENGTH) {
+      return images;
+    }
+    const cleanRoot = dirPath.trim();
+    if (hasUnsafeParentDir(cleanRoot)) {
+      return images;
+    }
+    try {
+      const rootStat = fs.lstatSync(cleanRoot);
+      if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return images;
+    } catch {
+      return images;
+    }
 
-    function walk(currentDir) {
+    const MAX_SCAN_DEPTH = 20;
+    const visitedDirs = new Set();
+    function walk(currentDir, depth = 0) {
+      if (depth > MAX_SCAN_DEPTH || images.length >= MAX_SCAN_FILES) return;
+      let dirStat;
+      try {
+        dirStat = fs.lstatSync(currentDir);
+      } catch {
+        return;
+      }
+      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return;
+      const dirKey = `${dirStat.dev}:${dirStat.ino}`;
+      if (visitedDirs.has(dirKey)) return;
+      visitedDirs.add(dirKey);
+
       const entries = fs.readdirSync(currentDir, { withFileTypes: true });
       // Sắp xếp tự nhiên để Chapter 1 trước Chapter 2, 01.jpg trước 02.jpg
       entries.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
 
       for (const entry of entries) {
-        if (entry.name.startsWith('.')) continue; // Bỏ qua file ẩn
+        if (images.length >= MAX_SCAN_FILES) break;
+        if (entry.name.startsWith('.') || entry.isSymbolicLink()) continue; // Bỏ qua file ẩn & symlink
         const fullPath = path.join(currentDir, entry.name);
         if (entry.isDirectory()) {
-          walk(fullPath);
+          walk(fullPath, depth + 1);
         } else if (entry.isFile()) {
           const ext = path.extname(entry.name).toLowerCase();
           if (IMAGE_EXTENSIONS.has(ext)) {
@@ -65,7 +136,7 @@ class AutoProcessor {
     }
 
     try {
-      walk(dirPath);
+      walk(cleanRoot, 0);
     } catch (err) {
       logger.error('[AutoProcessor] Scan error:', err.message);
     }
@@ -83,18 +154,39 @@ class AutoProcessor {
    * @returns {string} destPath (ví dụ: /path/to/xxx_translated/Dragon Ball/chapter 1/01.jpg)
    */
   static computeDestinationPath(inputDir, outputDir, filePath) {
-    const relPath = path.relative(inputDir, filePath);
-    const rootFolderName = path.basename(inputDir);
-    const outBase = path.basename(outputDir);
+    if (
+      typeof inputDir !== 'string' || hasControlChars(inputDir)
+      || typeof outputDir !== 'string' || hasControlChars(outputDir)
+      || typeof filePath !== 'string' || hasControlChars(filePath)
+    ) {
+      throw new Error('Đường dẫn đầu vào hoặc đầu ra không hợp lệ.');
+    }
+    const cleanIn = inputDir.trim();
+    const cleanOut = outputDir.trim();
+    const cleanFile = filePath.trim();
+    const resolvedIn = path.resolve(cleanIn);
+    const resolvedOut = path.resolve(cleanOut);
+    const resolvedFile = path.resolve(cleanFile);
+    const relPath = path.relative(resolvedIn, resolvedFile);
+    if (!isContainedRel(relPath)) {
+      throw new Error(`Đường dẫn tệp nằm ngoài thư mục đầu vào: ${filePath}`);
+    }
+
+    const rootFolderName = path.basename(cleanIn);
+    const outBase = path.basename(cleanOut);
 
     const isSameName = outBase.toLowerCase() === rootFolderName.toLowerCase();
     const isTranslatedSuffix = outBase.toLowerCase() === `${rootFolderName}_translated`.toLowerCase();
 
-    if (isSameName || isTranslatedSuffix) {
-      return path.join(outputDir, relPath);
-    }
+    const dest = (isSameName || isTranslatedSuffix)
+      ? path.join(cleanOut, relPath)
+      : path.join(cleanOut, rootFolderName, relPath);
 
-    return path.join(outputDir, rootFolderName, relPath);
+    const outRel = path.relative(resolvedOut, path.resolve(dest));
+    if (!isContainedRel(outRel)) {
+      throw new Error(`Đường dẫn đầu ra không hợp lệ: ${dest}`);
+    }
+    return dest;
   }
 
   get isProcessing() {
@@ -125,19 +217,38 @@ class AutoProcessor {
       throw new Error('Một tiến trình Auto-Processing khác đang chạy.');
     }
 
-    if (!inputDir || !fs.existsSync(inputDir)) {
+    if (!inputDir || typeof inputDir !== 'string' || hasControlChars(inputDir) || !inputDir.trim()) {
+      throw new Error(`Thư mục đầu vào không hợp lệ: ${inputDir}`);
+    }
+    const cleanIn = inputDir.trim();
+    if (hasUnsafeParentDir(cleanIn)) {
+      throw new Error(`Đường dẫn đầu vào không phải thư mục hợp lệ: ${inputDir}`);
+    }
+    let inStat;
+    try {
+      inStat = fs.lstatSync(cleanIn);
+    } catch {
       throw new Error(`Thư mục đầu vào không tồn tại: ${inputDir}`);
     }
-
-    if (!outputDir) {
-      throw new Error('Thư mục đầu ra không được để trống.');
+    if (inStat.isSymbolicLink() || !inStat.isDirectory()) {
+      throw new Error(`Đường dẫn đầu vào không phải thư mục hợp lệ: ${inputDir}`);
     }
+
+    if (!outputDir || typeof outputDir !== 'string' || hasControlChars(outputDir) || !outputDir.trim()) {
+      throw new Error('Thư mục đầu ra không hợp lệ.');
+    }
+    const cleanOut = outputDir.trim();
+    if (isSymlinkOnDisk(cleanOut) || hasUnsafeParentDir(cleanOut)) {
+      throw new Error('Thư mục đầu ra không được phép là symlink.');
+    }
+
+    const safeSettings = settings && typeof settings === 'object' ? settings : {};
 
     this._isProcessing = true;
     this._cancelled = false;
 
     // Quét toàn bộ ảnh
-    const allFiles = AutoProcessor.scanImagesRecursive(inputDir);
+    const allFiles = AutoProcessor.scanImagesRecursive(cleanIn);
     const total = allFiles.length;
 
     this._stats = {
@@ -151,7 +262,7 @@ class AutoProcessor {
       errors: [],
     };
 
-    logger.info(`[AutoProcessor] Bắt đầu xử lý ${total} file từ "${inputDir}" -> "${outputDir}"`);
+    logger.info(`[AutoProcessor] Bắt đầu xử lý ${total} file từ "${cleanIn}" -> "${cleanOut}"`);
 
     const emit = (status, currentFile = '', detail = '', stepData = null) => {
       if (typeof onProgress !== 'function') return;
@@ -184,7 +295,7 @@ class AutoProcessor {
 
     emit('start', '', `Tìm thấy ${total} file ảnh trong thư mục.`);
 
-    const skipExisting = settings.autoProcessing?.skipExisting !== false;
+    const skipExisting = safeSettings.autoProcessing?.skipExisting !== false;
 
     try {
       for (let i = 0; i < total; i++) {
@@ -194,16 +305,16 @@ class AutoProcessor {
         }
 
         const filePath = allFiles[i];
-        const destPath = AutoProcessor.computeDestinationPath(inputDir, outputDir, filePath);
-        const displayRelPath = path.relative(outputDir, destPath);
+        const destPath = AutoProcessor.computeDestinationPath(cleanIn, cleanOut, filePath);
+        const displayRelPath = path.relative(cleanOut, destPath);
         this._stats.current = i + 1;
         this._stats.currentFile = displayRelPath;
 
-        // Kiểm tra Skip Existing
-        if (skipExisting && fs.existsSync(destPath)) {
+        // Kiểm tra Skip Existing (chỉ skip file thực, không skip symlink)
+        if (skipExisting) {
           try {
-            const stat = fs.statSync(destPath);
-            if (stat.size > 500) {
+            const stat = fs.lstatSync(destPath);
+            if (!stat.isSymbolicLink() && stat.isFile() && stat.size > 500) {
               this._stats.skipped++;
               logger.info(`[AutoProcessor] Bỏ qua file đã tồn tại: ${displayRelPath}`);
               emit('processing', displayRelPath, `[${i + 1}/${total}] Bỏ qua file đã dịch: ${displayRelPath}`);
@@ -217,16 +328,29 @@ class AutoProcessor {
         try {
           // Tạo thư mục cha tại output nếu chưa có
           const destDir = path.dirname(destPath);
+          if (hasUnsafeParentDir(destPath) || isSymlinkOnDisk(destDir) || isSymlinkOnDisk(destPath)) {
+            throw new Error('Không được phép ghi đè qua symlink');
+          }
           if (!fs.existsSync(destDir)) {
             fs.mkdirSync(destDir, { recursive: true });
           }
+          if (hasUnsafeParentDir(destPath) || isSymlinkOnDisk(cleanOut) || isSymlinkOnDisk(destDir)) {
+            throw new Error('Không được phép ghi đè qua symlink');
+          }
 
+          if (hasUnsafeParentDir(filePath)) {
+            throw new Error('File nguồn không hợp lệ hoặc vượt quá giới hạn kích thước');
+          }
+          const srcStat = fs.lstatSync(filePath);
+          if (srcStat.isSymbolicLink() || !srcStat.isFile() || srcStat.size > MAX_IMAGE_BYTES) {
+            throw new Error('File nguồn không hợp lệ hoặc vượt quá giới hạn kích thước');
+          }
           const imageBuffer = fs.readFileSync(filePath);
 
           // Chạy pipeline cho trang này
           const pageResult = await this._pipeline.translatePage(
             imageBuffer,
-            settings,
+            safeSettings,
             (stepProgress) => {
               emit('processing', displayRelPath, `[${i + 1}/${total}] ${displayRelPath}: ${stepProgress.detail || ''}`, stepProgress);
             }
@@ -234,9 +358,28 @@ class AutoProcessor {
 
           if (this._cancelled) break;
 
-          // Lưu ảnh kết quả đã typeset vào destPath
+          if (hasUnsafeParentDir(destPath) || isSymlinkOnDisk(destDir) || isSymlinkOnDisk(destPath)) {
+            throw new Error('Không được phép ghi đè qua symlink');
+          }
+          // Lưu ảnh kết quả đã typeset vào destPath (atomic)
           const outBuffer = pageResult.finalImage || pageResult.cleanImage || imageBuffer;
-          fs.writeFileSync(destPath, outBuffer);
+          const tmpDest = `${destPath}.part-${process.pid}-${Date.now()}-${crypto.randomBytes(6).toString('hex')}`;
+          let tmpCreated = false;
+          try {
+            fs.writeFileSync(tmpDest, outBuffer, { mode: 0o600, flag: 'wx' });
+            tmpCreated = true;
+            if (hasUnsafeParentDir(destPath) || isSymlinkOnDisk(destDir) || isSymlinkOnDisk(destPath)) {
+              throw new Error('Không được phép ghi đè qua symlink');
+            }
+            fs.renameSync(tmpDest, destPath);
+          } catch (writeErr) {
+            if (tmpCreated && !isSymlinkOnDisk(tmpDest)) {
+              try {
+                fs.rmSync(tmpDest, { force: true });
+              } catch {}
+            }
+            throw writeErr;
+          }
 
           this._stats.success++;
           logger.info(`[AutoProcessor] Đã xuất thành công: ${destPath}`);

@@ -1,5 +1,9 @@
 const MAX_LENGTH_FOLDER_NAME = 255;
 
+/** Control characters & Unicode bidi override chars (Trojan Source / spoofing guard). */
+const CONTROL_AND_BIDI_CHARS = /[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g;
+/** Windows reserved device names. */
+const WINDOWS_RESERVED_NAME_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
 /** ASCII colon plus fullwidth / small / ratio colons that some volumes reject (EACCES/EINVAL). */
 const COLON_LIKE_CHARS = /[:：﹕∶]/g;
 /** Windows-illegal chars plus fullwidth lookalikes (／＼＊？＂＜＞｜). */
@@ -7,15 +11,38 @@ const WINDOWS_UNSAFE_CHARS = /[<>:"|?*\\/／＼＊？＂＜＞｜]/g;
 
 /** Hệ thống tính NAME_MAX theo byte (UTF-8); cắt an toàn, không tách giữa byte ký tự. */
 function truncateUtf8ToMaxBytes(str, maxBytes) {
+  if (!Number.isFinite(maxBytes) || maxBytes <= 0) return '';
   const buf = Buffer.from(str, 'utf8');
   if (buf.length <= maxBytes) return str;
-  let end = maxBytes;
-  while (end > 0 && (buf[end - 1] & 0xc0) === 0x80) end -= 1;
+  let i = maxBytes - 1;
+  while (i > 0 && (buf[i] & 0xc0) === 0x80) i -= 1;
+  if ((buf[i] & 0xc0) === 0x80) return '';
+  const lead = buf[i];
+  const charLen =
+    (lead & 0x80) === 0
+      ? 1
+      : (lead & 0xe0) === 0xc0
+        ? 2
+        : (lead & 0xf0) === 0xe0
+          ? 3
+          : (lead & 0xf8) === 0xf0
+            ? 4
+            : 1;
+  const end = i + charLen <= maxBytes ? i + charLen : i;
   return buf.subarray(0, end).toString('utf8');
 }
 
+function neutralizeWindowsReservedName(name, maxBytes) {
+  if (!name || !WINDOWS_RESERVED_NAME_RE.test(name)) return name;
+  const candidate = `${name}_`;
+  if (Buffer.byteLength(candidate, 'utf8') <= maxBytes) return candidate;
+  const trimmed = truncateUtf8ToMaxBytes(name, Math.max(0, maxBytes - 1));
+  return trimmed ? `${trimmed}_` : '';
+}
+
 function stripUnsafePathChars(originalString) {
-  let folderName = String(originalString).replace(COLON_LIKE_CHARS, ' ').replace(/\s+/g, ' ');
+  let folderName = String(originalString).replace(CONTROL_AND_BIDI_CHARS, '');
+  folderName = folderName.replace(COLON_LIKE_CHARS, ' ').replace(/\s+/g, ' ');
   folderName = folderName.replace(WINDOWS_UNSAFE_CHARS, '');
   folderName = folderName.trim();
   // Windows không cho phép tên thư mục kết thúc bằng dấu chấm hoặc khoảng trắng
@@ -24,20 +51,21 @@ function stripUnsafePathChars(originalString) {
 
 function formatFolderName(originalString, maxLength = MAX_LENGTH_FOLDER_NAME) {
   if (originalString == null || originalString === '') return '';
+  const safeMax = Number.isFinite(maxLength) && maxLength > 0
+    ? Math.min(Math.floor(maxLength), MAX_LENGTH_FOLDER_NAME)
+    : MAX_LENGTH_FOLDER_NAME;
   let folderName = stripUnsafePathChars(originalString);
-  folderName = folderName.substring(0, Math.min(folderName.length, maxLength));
-  const result = truncateUtf8ToMaxBytes(folderName, maxLength);
-  // Đảm bảo sau khi truncate cũng không kết thúc bằng dấu chấm hoặc khoảng trắng
-  return result.replace(/[\s.]+$/g, '');
+  folderName = folderName.substring(0, Math.min(folderName.length, safeMax));
+  const result = truncateUtf8ToMaxBytes(folderName, safeMax).replace(/[\s.]+$/g, '');
+  return neutralizeWindowsReservedName(result, safeMax);
 }
 
 function formatChapterTitle(title) {
   if (title == null) return '';
   let s = stripUnsafePathChars(String(title));
   s = s.substring(0, Math.min(s.length, MAX_LENGTH_FOLDER_NAME));
-  const result = truncateUtf8ToMaxBytes(s, MAX_LENGTH_FOLDER_NAME);
-  // Đảm bảo sau khi truncate cũng không kết thúc bằng dấu chấm hoặc khoảng trắng
-  return result.replace(/[\s.]+$/g, '');
+  const result = truncateUtf8ToMaxBytes(s, MAX_LENGTH_FOLDER_NAME).replace(/[\s.]+$/g, '');
+  return neutralizeWindowsReservedName(result, MAX_LENGTH_FOLDER_NAME);
 }
 
 /**
@@ -116,7 +144,7 @@ function isFlatChapterLayout(formatOptions) {
  */
 function extractChapterNumberString(title) {
   if (title == null || title === '') return null;
-  const s = String(title);
+  const s = String(title).slice(0, 500);
   const afterKw =
     /(?:chapter|chapters|chương|chap(?:ter)?|hồi|hoi|ch\.|c\.)\s*[-#:]?\s*(\d+(?:\.\d+)?)/i;
   const m1 = s.match(afterKw);
@@ -193,7 +221,12 @@ function getFlatChapterImageNamePrefix(chapterTitle, formatOptions) {
  * @param {object} [formatOptions]
  */
 function formatChapterPageFileName(chapterTitle, pageIndex, ext, formatOptions) {
-  const safeExt = String(ext || 'jpg').replace(/^\./, '').trim() || 'jpg';
+  const safeExt =
+    String(ext || 'jpg')
+      .replace(/^\./, '')
+      .replace(/[^a-zA-Z0-9]/g, '')
+      .slice(0, 10)
+      .toLowerCase() || 'jpg';
   const idx = Math.max(1, Math.floor(Number(pageIndex) || 1));
   if (isFlatChapterLayout(formatOptions)) {
     const label = formatChapterFolderName(chapterTitle, formatOptions);

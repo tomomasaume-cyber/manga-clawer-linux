@@ -1,3 +1,5 @@
+'use strict';
+
 /**
  * NcnnBatchRunner — High-throughput batch processor for NCNN-Vulkan engines.
  *
@@ -8,8 +10,138 @@
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const crypto = require('crypto');
 const { spawn } = require('child_process');
 const imageOptimizer = require('./imageOptimizer');
+
+const MAX_STDIO_CHARS = 64 * 1024;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const SAFE_MODEL_NAME_RE = /^[A-Za-z0-9._-]+$/;
+const SAFE_GPU_ID_RE = /^-?\d+(?:,-?\d+)*$/;
+const SAFE_EXT_RE = /^\.[A-Za-z0-9]{1,8}$/;
+const VALID_OUTPUT_FORMATS = new Set(['png', 'jpg', 'jpeg', 'webp', 'original']);
+const DARWIN_SYSTEM_SYMLINK_PARENTS = new Set(['/var', '/tmp', '/etc']);
+
+function isSymlinkPath(p) {
+  try {
+    return fs.lstatSync(p).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+function hasUnsafeParentDir(targetPath) {
+  let cur = path.dirname(path.resolve(targetPath));
+  while (true) {
+    if (!((process.platform === 'darwin' || os.type() === 'Darwin') && DARWIN_SYSTEM_SYMLINK_PARENTS.has(cur))) {
+      try {
+        const st = fs.lstatSync(cur);
+        if (st.isSymbolicLink() || !st.isDirectory()) return true;
+      } catch (err) {
+        if (!err || err.code !== 'ENOENT') return true;
+      }
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return false;
+}
+
+function ensureSafeDirSync(dirPath, errMsg = 'Refusing to use symlinked or non-directory path') {
+  if (hasUnsafeParentDir(dirPath)) {
+    throw new Error(errMsg);
+  }
+  let st = null;
+  try {
+    st = fs.lstatSync(dirPath);
+  } catch (err) {
+    if (!err || err.code !== 'ENOENT') throw err;
+  }
+  if (st) {
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(errMsg);
+    }
+    return;
+  }
+  fs.mkdirSync(dirPath, { recursive: true });
+  const created = fs.lstatSync(dirPath);
+  if (created.isSymbolicLink() || !created.isDirectory()) {
+    throw new Error(errMsg);
+  }
+}
+
+function isRegularNonSymlinkFile(p) {
+  if (typeof p !== 'string' || !p || CONTROL_CHAR_RE.test(p)) return false;
+  if (hasUnsafeParentDir(p)) return false;
+  try {
+    const st = fs.lstatSync(p);
+    return !st.isSymbolicLink() && st.isFile();
+  } catch {
+    return false;
+  }
+}
+
+function assertSafeDirPath(p, label) {
+  if (typeof p !== 'string' || CONTROL_CHAR_RE.test(p) || !p.trim()) {
+    throw new Error(`Invalid ${label}`);
+  }
+  return p.trim();
+}
+
+function isPathInsideDir(baseDir, candidatePath) {
+  const resolvedBase = path.resolve(baseDir);
+  const resolvedCandidate = path.resolve(candidatePath);
+  const rel = path.relative(resolvedBase, resolvedCandidate);
+  return Boolean(rel) && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
+function appendBoundedStdio(existing, chunk, maxChars = MAX_STDIO_CHARS) {
+  const limit = Number.isFinite(Number(maxChars)) && Number(maxChars) > 0 ? Math.floor(Number(maxChars)) : MAX_STDIO_CHARS;
+  const combined = `${existing || ''}${chunk || ''}`;
+  return combined.length > limit ? combined.slice(combined.length - limit) : combined;
+}
+
+function isSameFilePath(a, b) {
+  const ra = path.resolve(String(a || ''));
+  const rb = path.resolve(String(b || ''));
+  if (process.platform === 'win32' || process.platform === 'darwin') {
+    return ra.toLowerCase() === rb.toLowerCase();
+  }
+  return ra === rb;
+}
+
+async function copyFileAtomic(srcPath, destPath) {
+  if (
+    typeof srcPath !== 'string'
+    || CONTROL_CHAR_RE.test(srcPath)
+    || typeof destPath !== 'string'
+    || CONTROL_CHAR_RE.test(destPath)
+  ) {
+    throw new Error('Invalid copy path');
+  }
+  if (
+    isSymlinkPath(srcPath)
+    || hasUnsafeParentDir(srcPath)
+    || isSymlinkPath(destPath)
+    || isSymlinkPath(path.dirname(destPath))
+    || hasUnsafeParentDir(destPath)
+  ) {
+    throw new Error('Refusing to copy through symlink');
+  }
+  if (isSameFilePath(srcPath, destPath)) return;
+  const tmpPath = `${destPath}.part-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
+  try {
+    await fs.promises.copyFile(srcPath, tmpPath);
+    if (isSymlinkPath(destPath) || isSymlinkPath(path.dirname(destPath)) || hasUnsafeParentDir(destPath)) {
+      throw new Error('Refusing to copy through symlink');
+    }
+    await fs.promises.rename(tmpPath, destPath);
+  } catch (err) {
+    try { await fs.promises.rm(tmpPath, { force: true }); } catch {}
+    throw err;
+  }
+}
 
 class NcnnBatchRunner {
   constructor(binaryManager = null) {
@@ -92,6 +224,9 @@ class NcnnBatchRunner {
    * @returns {string[]}
    */
   buildBatchArgs(opts) {
+    if (!opts || typeof opts !== 'object') {
+      throw new Error('Invalid batch options');
+    }
     const {
       engineId,
       modelId,
@@ -106,42 +241,59 @@ class NcnnBatchRunner {
       outputFormat = 'png',
     } = opts;
 
+    const cleanInputDir = assertSafeDirPath(inputDir, 'inputDir');
+    const cleanOutputDir = assertSafeDirPath(outputDir, 'outputDir');
+    const cleanModelDir = modelDir ? assertSafeDirPath(modelDir, 'modelDir') : '';
+    if (modelName) {
+      if (typeof modelName !== 'string' || modelName.startsWith('-') || !SAFE_MODEL_NAME_RE.test(modelName)) {
+        throw new Error('Invalid modelName');
+      }
+    }
+    const parsedScale = Number(scale);
+    const safeScale = Number.isFinite(parsedScale) ? Math.min(16, Math.max(1, Math.floor(parsedScale))) : 2;
+    const parsedDenoise = Number(denoise);
+    const safeDenoise = Number.isFinite(parsedDenoise) ? Math.min(3, Math.max(-1, Math.floor(parsedDenoise))) : -1;
+    const fmt = String(outputFormat || 'png').toLowerCase();
+    if (!VALID_OUTPUT_FORMATS.has(fmt)) {
+      throw new Error('Invalid outputFormat');
+    }
+
     const args = ['-v'];
 
-    const normInput = process.platform === 'win32' ? path.normalize(inputDir) : inputDir;
-    const normOutput = process.platform === 'win32' ? path.normalize(outputDir) : outputDir;
+    const normInput = process.platform === 'win32' ? path.normalize(cleanInputDir) : cleanInputDir;
+    const normOutput = process.platform === 'win32' ? path.normalize(cleanOutputDir) : cleanOutputDir;
 
     args.push('-i', normInput, '-o', normOutput);
-    args.push('-s', String(scale));
+    args.push('-s', String(safeScale));
 
     if (engineId === 'realesrgan') {
       if (modelName) {
         args.push('-n', modelName);
       }
-      if (modelDir) {
-        args.push('-m', process.platform === 'win32' ? path.normalize(modelDir) : modelDir);
+      if (cleanModelDir) {
+        args.push('-m', process.platform === 'win32' ? path.normalize(cleanModelDir) : cleanModelDir);
       }
     } else if (engineId === 'waifu2x') {
-      if (modelDir) {
-        args.push('-m', process.platform === 'win32' ? path.normalize(modelDir) : modelDir);
+      if (cleanModelDir) {
+        args.push('-m', process.platform === 'win32' ? path.normalize(cleanModelDir) : cleanModelDir);
       }
-      args.push('-n', String(denoise));
+      args.push('-n', String(safeDenoise));
     } else if (engineId === 'realcugan') {
-      if (modelDir) {
-        args.push('-m', process.platform === 'win32' ? path.normalize(modelDir) : modelDir);
+      if (cleanModelDir) {
+        args.push('-m', process.platform === 'win32' ? path.normalize(cleanModelDir) : cleanModelDir);
       }
-      let effectiveDenoise = denoise;
+      let effectiveDenoise = safeDenoise;
       if (modelId === 'realcugan-nose') {
         effectiveDenoise = 0;
-      } else if (modelId === 'realcugan-pro' || scale > 2) {
-        if (denoise === 1 || denoise === 2) {
+      } else if (modelId === 'realcugan-pro' || safeScale > 2) {
+        if (safeDenoise === 1 || safeDenoise === 2) {
           effectiveDenoise = -1;
         }
       }
       args.push('-n', String(effectiveDenoise));
     }
 
-    const effectiveTile = this.getEffectiveTileSize(tileSize, engineId, scale);
+    const effectiveTile = this.getEffectiveTileSize(tileSize, engineId, safeScale);
     if (effectiveTile > 0) {
       args.push('-t', String(effectiveTile));
     }
@@ -150,11 +302,15 @@ class NcnnBatchRunner {
     args.push('-j', '1:1:1');
 
     if (gpuId !== undefined && gpuId !== null && gpuId !== 'auto' && String(gpuId).trim() !== '') {
-      args.push('-g', String(gpuId));
+      const g = String(gpuId).trim();
+      if (!SAFE_GPU_ID_RE.test(g)) {
+        throw new Error('Invalid gpuId');
+      }
+      args.push('-g', g);
     }
 
-    if (outputFormat && outputFormat !== 'original') {
-      args.push('-f', outputFormat === 'jpeg' ? 'jpg' : outputFormat);
+    if (fmt && fmt !== 'original') {
+      args.push('-f', fmt === 'jpeg' ? 'jpg' : fmt);
     }
 
     return args;
@@ -207,9 +363,52 @@ class NcnnBatchRunner {
    * @returns {Promise<Object>}
    */
   async finalizeOutputFile(srcOut, targetDest, compressOptions = {}) {
+    if (
+      typeof srcOut !== 'string'
+      || CONTROL_CHAR_RE.test(srcOut)
+      || !srcOut.trim()
+      || typeof targetDest !== 'string'
+      || CONTROL_CHAR_RE.test(targetDest)
+      || !targetDest.trim()
+    ) {
+      return {
+        success: false,
+        error: 'Invalid output path',
+        originalBytes: 0,
+        optimizedBytes: 0,
+        savedBytes: 0,
+        savedPercent: 0,
+      };
+    }
     const targetDir = path.dirname(targetDest);
+    if (
+      isSymlinkPath(srcOut)
+      || hasUnsafeParentDir(srcOut)
+      || isSymlinkPath(targetDest)
+      || isSymlinkPath(targetDir)
+      || hasUnsafeParentDir(targetDest)
+    ) {
+      return {
+        success: false,
+        error: 'Refusing to write through symlink',
+        originalBytes: 0,
+        optimizedBytes: 0,
+        savedBytes: 0,
+        savedPercent: 0,
+      };
+    }
     if (!fs.existsSync(targetDir)) {
       await fs.promises.mkdir(targetDir, { recursive: true });
+    }
+    if (isSymlinkPath(targetDir) || hasUnsafeParentDir(targetDest)) {
+      return {
+        success: false,
+        error: 'Refusing to write through symlink',
+        originalBytes: 0,
+        optimizedBytes: 0,
+        savedBytes: 0,
+        savedPercent: 0,
+      };
     }
 
     // Safety guard: detect if NCNN generated a corrupt all-black image (Vulkan OOM/device lost)
@@ -240,7 +439,7 @@ class NcnnBatchRunner {
         return result;
       } catch (err) {
         console.error('[NcnnBatchRunner] optimizeUpscaledImage error, falling back to copy:', err);
-        await fs.promises.copyFile(srcOut, targetDest);
+        await copyFileAtomic(srcOut, targetDest);
         let outSize = 0;
         try {
           outSize = (await fs.promises.stat(targetDest)).size;
@@ -257,7 +456,7 @@ class NcnnBatchRunner {
       }
     }
 
-    await fs.promises.copyFile(srcOut, targetDest);
+    await copyFileAtomic(srcOut, targetDest);
     let outSize = 0;
     try {
       outSize = (await fs.promises.stat(targetDest)).size;
@@ -281,6 +480,9 @@ class NcnnBatchRunner {
     if (!images || images.length === 0) {
       return { success: true, processedCount: 0 };
     }
+    if (!opts || typeof opts !== 'object') {
+      return { success: false, processedCount: 0, error: 'Missing upscale options' };
+    }
 
     this._cancelled = false;
     const {
@@ -299,30 +501,37 @@ class NcnnBatchRunner {
       onProgress,
     } = opts;
 
-    if (!binaryPath || !fs.existsSync(binaryPath)) {
+    if (!isRegularNonSymlinkFile(binaryPath)) {
       return { success: false, processedCount: 0, error: `Binary not found: ${binaryPath}` };
     }
+    if (typeof outputDir !== 'string' || CONTROL_CHAR_RE.test(outputDir) || !outputDir.trim()) {
+      return { success: false, processedCount: 0, error: 'Invalid output directory' };
+    }
+    const cleanOutputDir = outputDir.trim();
+    if (isSymlinkPath(cleanOutputDir)) {
+      return { success: false, processedCount: 0, error: 'Invalid output directory' };
+    }
 
-    const batchId = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-    const baseStaging = path.join(os.tmpdir(), 'manga_crawler_ncnn_batch');
-    const stagingIn = path.join(baseStaging, `in_${batchId}`);
-    const stagingOut = path.join(baseStaging, `out_${batchId}`);
+    const batchStagingRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'manga_crawler_ncnn_batch-'));
+    const stagingIn = path.join(batchStagingRoot, 'in');
+    const stagingOut = path.join(batchStagingRoot, 'out');
 
-    this._activeStagingDirs.add(stagingIn);
-    this._activeStagingDirs.add(stagingOut);
+    this._activeStagingDirs.add(batchStagingRoot);
 
     try {
-      fs.mkdirSync(stagingIn, { recursive: true });
-      fs.mkdirSync(stagingOut, { recursive: true });
-      if (!fs.existsSync(outputDir)) {
-        fs.mkdirSync(outputDir, { recursive: true });
-      }
+      ensureSafeDirSync(stagingIn, 'Invalid staging input directory');
+      ensureSafeDirSync(stagingOut, 'Invalid staging output directory');
+      ensureSafeDirSync(cleanOutputDir, 'Refusing to write into symlinked or non-directory output directory');
 
       // Map staged filenames to real filenames
       const fileMap = new Map();
       for (let i = 0; i < images.length; i++) {
-        const src = images[i].absolutePath;
-        const ext = path.extname(src);
+        const src = images[i] && images[i].absolutePath;
+        if (!isRegularNonSymlinkFile(src)) {
+          return { success: false, processedCount: 0, error: `Invalid input image path: ${src}` };
+        }
+        const rawExt = path.extname(src);
+        const ext = SAFE_EXT_RE.test(rawExt) ? rawExt : '.png';
         const stageName = `img_${String(i).padStart(5, '0')}${ext}`;
         const stagePath = path.join(stagingIn, stageName);
 
@@ -333,10 +542,11 @@ class NcnnBatchRunner {
           fs.copyFileSync(src, stagePath);
         }
 
+        const safeFileName = path.basename(String((images[i] && images[i].fileName) || path.basename(src)));
         fileMap.set(stageName, {
           sourcePath: src,
           targetOutput: images[i].output,
-          targetFileName: images[i].fileName || path.basename(src),
+          targetFileName: safeFileName,
           stageBase: `img_${String(i).padStart(5, '0')}`,
         });
       }
@@ -391,12 +601,21 @@ class NcnnBatchRunner {
               return;
             }
 
+            if (!isPathInsideDir(stagingOut, srcOut)) {
+              inFlightFiles.delete(entry);
+              return;
+            }
             let targetDest = mapped.targetOutput;
             if (!targetDest) {
               const outExt = path.extname(entry);
               const originalExt = path.extname(mapped.targetFileName);
-              const nameWithoutExt = mapped.targetFileName.slice(0, -originalExt.length);
+              const baseFileName = path.basename(mapped.targetFileName);
+              const nameWithoutExt = originalExt ? baseFileName.slice(0, -originalExt.length) : baseFileName;
               targetDest = path.join(outputDir, `${nameWithoutExt}${outExt}`);
+              if (!isPathInsideDir(outputDir, targetDest)) {
+                inFlightFiles.delete(entry);
+                return;
+              }
             }
 
             const optResult = await this.finalizeOutputFile(srcOut, targetDest, compress);
@@ -407,7 +626,7 @@ class NcnnBatchRunner {
               blackImagesDetected++;
               // Fallback: Copy original source file so output folder never has missing/corrupted files
               try {
-                await fs.promises.copyFile(mapped.sourcePath, targetDest);
+                await copyFileAtomic(mapped.sourcePath, targetDest);
               } catch {}
               processedCount++;
               onProgress?.({
@@ -490,8 +709,8 @@ class NcnnBatchRunner {
               const srcOut = path.join(stagingOut, entry);
               let currentSize = 0;
               try {
-                const stat = fs.statSync(srcOut);
-                if (stat.size <= 0) continue; // File is still being created/flushed
+                const stat = fs.lstatSync(srcOut);
+                if (stat.isSymbolicLink() || !stat.isFile() || stat.size <= 0) continue; // File is still being created/flushed
                 currentSize = stat.size;
               } catch {
                 continue;
@@ -532,9 +751,9 @@ class NcnnBatchRunner {
         const handleChunk = (chunk, isStderr = false) => {
           const str = chunk.toString();
           if (isStderr) {
-            stderrData += str;
+            stderrData = appendBoundedStdio(stderrData, str);
           } else {
-            stdoutData += str;
+            stdoutData = appendBoundedStdio(stdoutData, str);
           }
 
           // Parse file completion events from stdout or stderr
@@ -542,8 +761,11 @@ class NcnnBatchRunner {
           if (events.length > 0) {
             for (const ev of events) {
               const entryName = path.basename(ev.outputFile);
-              readyEntries.add(entryName);
-              queueProcessEntry(entryName, ev.outputFile);
+              const safeSrcOut = path.join(stagingOut, entryName);
+              if (isPathInsideDir(stagingOut, safeSrcOut)) {
+                readyEntries.add(entryName);
+                queueProcessEntry(entryName, safeSrcOut);
+              }
             }
           } else {
             // Check files on disk
@@ -604,7 +826,9 @@ class NcnnBatchRunner {
             // Ensure all output files are moved and reported
             checkCompletedFiles();
             await finalizeQueue;
-            while (inFlightFiles.size > 0) {
+            let waitIters = 0;
+            while (inFlightFiles.size > 0 && waitIters < 1500) {
+              waitIters += 1;
               await new Promise((r) => setTimeout(r, 20));
             }
 
@@ -637,13 +861,14 @@ class NcnnBatchRunner {
     } finally {
       // Cleanup staging
       try {
-        fs.rmSync(stagingIn, { recursive: true, force: true });
-        fs.rmSync(stagingOut, { recursive: true, force: true });
+        fs.rmSync(batchStagingRoot, { recursive: true, force: true });
       } catch {}
-      this._activeStagingDirs.delete(stagingIn);
-      this._activeStagingDirs.delete(stagingOut);
+      this._activeStagingDirs.delete(batchStagingRoot);
     }
   }
 }
+
+NcnnBatchRunner.MAX_STDIO_CHARS = MAX_STDIO_CHARS;
+NcnnBatchRunner.appendBoundedStdio = appendBoundedStdio;
 
 module.exports = NcnnBatchRunner;

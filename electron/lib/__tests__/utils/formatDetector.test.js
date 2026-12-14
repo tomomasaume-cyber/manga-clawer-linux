@@ -69,13 +69,23 @@ describe('detectFormat — unit tests', () => {
 
 // ─── SUPPORTED_EXTENSIONS ─────────────────────────────────────────────────────
 describe('SUPPORTED_EXTENSIONS', () => {
-  test('contains all 6 expected extensions', () => {
-    expect(SUPPORTED_EXTENSIONS).toEqual(['.cbz', '.zip', '.cbr', '.rar', '.pdf', '.epub']);
+  test('contains all 9 expected extensions', () => {
+    expect(SUPPORTED_EXTENSIONS).toEqual([
+      '.cbz',
+      '.zip',
+      '.cbr',
+      '.rar',
+      '.pdf',
+      '.epub',
+      '.mobi',
+      '.azw',
+      '.azw3',
+    ]);
   });
 
   test('all entries are lowercase with leading dot', () => {
     for (const ext of SUPPORTED_EXTENSIONS) {
-      expect(ext).toMatch(/^\.[a-z]+$/);
+      expect(ext).toMatch(/^\.[a-z0-9]+$/);
     }
   });
 });

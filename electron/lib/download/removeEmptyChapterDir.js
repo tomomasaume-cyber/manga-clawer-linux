@@ -3,6 +3,8 @@
 const fs = require('fs');
 const path = require('path');
 
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+
 /**
  * True when a directory entry is ignorable junk (macOS metadata), not real download content.
  * @param {string} name
@@ -18,39 +20,47 @@ function isIgnorableDirEntry(name) {
 /**
  * Remove a chapter directory only when it has no real download content.
  * Keeps folders that contain any file (even empty) so resume/partial downloads stay intact.
- * Treats .DS_Store / AppleDouble (._*) as empty junk and removes them with the folder.
+ * Treats .DS_Store / AppleDouble (._*) regular files as empty junk and removes them with the folder.
  *
  * @param {string} chapterDir - Absolute path to the chapter folder
  * @returns {boolean} true if the directory was removed
  */
 function removeEmptyChapterDir(chapterDir) {
-  const target = String(chapterDir || '').trim();
+  if (typeof chapterDir !== 'string' || CONTROL_CHAR_RE.test(chapterDir)) return false;
+  const target = chapterDir.trim();
   if (!target) return false;
+  const resolved = path.resolve(target);
+  if (path.parse(resolved).root === resolved) return false;
 
   let st;
   try {
-    if (!fs.existsSync(target)) return false;
-    st = fs.statSync(target);
+    st = fs.lstatSync(resolved);
   } catch {
     return false;
   }
-  if (!st.isDirectory()) return false;
+  if (st.isSymbolicLink() || !st.isDirectory()) return false;
 
   let entries;
   try {
-    entries = fs.readdirSync(target);
+    entries = fs.readdirSync(resolved, { withFileTypes: true });
   } catch {
     return false;
   }
 
-  const real_entries = entries.filter((name) => !isIgnorableDirEntry(name));
-  if (real_entries.length > 0) return false;
+  for (const entry of entries) {
+    if (entry.isSymbolicLink() || !entry.isFile() || !isIgnorableDirEntry(entry.name)) {
+      return false;
+    }
+  }
 
   try {
-    for (const name of entries) {
-      fs.rmSync(path.join(target, name), { recursive: true, force: true });
+    for (const entry of entries) {
+      const entryPath = path.join(resolved, entry.name);
+      const entryStat = fs.lstatSync(entryPath);
+      if (entryStat.isSymbolicLink() || !entryStat.isFile()) return false;
+      fs.unlinkSync(entryPath);
     }
-    fs.rmdirSync(target);
+    fs.rmdirSync(resolved);
     return true;
   } catch {
     return false;

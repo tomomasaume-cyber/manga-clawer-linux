@@ -1,10 +1,13 @@
 const MIN_ZOOM_FACTOR = 0.5;
 const MAX_ZOOM_FACTOR = 2.0;
 const DEFAULT_ZOOM_FACTOR = 1.0;
-const ZOOM_STEPS = [0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0];
+const ZOOM_STEPS = Object.freeze([0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0]);
 const ZOOM_EPSILON = 0.005;
 
 function clampZoomFactor(value) {
+  if (typeof value === 'boolean' || typeof value === 'symbol' || (value !== null && typeof value === 'object')) {
+    return DEFAULT_ZOOM_FACTOR;
+  }
   const num = Number(value);
   if (!Number.isFinite(num) || num <= 0) return DEFAULT_ZOOM_FACTOR;
   const clamped = Math.min(MAX_ZOOM_FACTOR, Math.max(MIN_ZOOM_FACTOR, num));

@@ -1,7 +1,13 @@
 'use strict';
 
+const crypto = require('crypto');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
+
+function isContainedRel(rel) {
+  return Boolean(rel) && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
 const fg = require('fast-glob');
 const logger = require('../../shared/logger').createLogger('SplitDoublePage');
 const { getSharp } = require('../../shared/checkSharp');
@@ -10,10 +16,100 @@ const IMAGE_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif', '.avif']);
 const IMAGE_GLOB = '*.{jpg,jpeg,png,webp,gif,avif}';
 const IMAGE_GLOB_REC = '**/*.{jpg,jpeg,png,webp,gif,avif}';
 const FORMAT_EXT = { jpg: '.jpg', png: '.png', webp: '.webp', original: null };
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const MAX_IMAGE_FILE_BYTES = 100 * 1024 * 1024;
+const DARWIN_SYSTEM_SYMLINK_PARENTS = new Set(['/var', '/tmp', '/etc']);
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+function hasControlChars(val) {
+  return typeof val === 'string' && CONTROL_CHAR_RE.test(val);
+}
+
+function isSymlinkSync(filePath) {
+  try {
+    return fs.lstatSync(filePath).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+function hasUnsafeParentDir(targetPath) {
+  let cur = path.dirname(path.resolve(targetPath));
+  while (true) {
+    if (!((process.platform === 'darwin' || os.type() === 'Darwin') && DARWIN_SYSTEM_SYMLINK_PARENTS.has(cur))) {
+      try {
+        const st = fs.lstatSync(cur);
+        if (st.isSymbolicLink() || !st.isDirectory()) return true;
+      } catch (err) {
+        if (!err || err.code !== 'ENOENT') return true;
+      }
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return false;
+}
+
+function isSafeRegularFileSync(filePath) {
+  if (typeof filePath !== 'string' || !filePath.trim() || hasControlChars(filePath)) {
+    return false;
+  }
+  const clean = filePath.trim();
+  if (hasUnsafeParentDir(clean)) {
+    return false;
+  }
+  try {
+    const st = fs.lstatSync(clean);
+    return !st.isSymbolicLink() && st.isFile() && st.size <= MAX_IMAGE_FILE_BYTES;
+  } catch {
+    return false;
+  }
+}
+
+async function assertSafeInputFile(filePath) {
+  if (typeof filePath !== 'string' || !filePath.trim() || hasControlChars(filePath)) {
+    throw new Error('Invalid input image path');
+  }
+  const clean = filePath.trim();
+  if (hasUnsafeParentDir(clean)) {
+    throw new Error('Refusing symlink or non-regular input file');
+  }
+  const st = await fs.promises.lstat(clean);
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new Error('Refusing symlink or non-regular input file');
+  }
+  if (st.size > MAX_IMAGE_FILE_BYTES) {
+    throw new Error('Input image exceeds maximum allowed size');
+  }
+  return st;
+}
+
+async function assertSafeOutputTarget(targetPath) {
+  if (typeof targetPath !== 'string' || !targetPath.trim() || hasControlChars(targetPath)) {
+    throw new Error('Invalid output path');
+  }
+  if (isSymlinkSync(path.dirname(targetPath)) || hasUnsafeParentDir(targetPath)) {
+    throw new Error('Refusing symlink output directory');
+  }
+  let st = null;
+  try {
+    st = await fs.promises.lstat(targetPath);
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return;
+    throw err;
+  }
+  if (st.isSymbolicLink()) {
+    throw new Error('Refusing to overwrite symlink output target');
+  }
+}
+
+function finiteOrDefault(val, fallback) {
+  return typeof val === 'number' && Number.isFinite(val) ? val : fallback;
+}
 
 function normalizeExt(ext) {
   const e = String(ext || '').toLowerCase();
@@ -40,15 +136,36 @@ function resolveOutputExt(sourceExt, outputFormat) {
  * When outputDir is provided, preserves the nested relative subdirectories (con, cháu, etc.).
  */
 function resolveTargetDir({ sourceDir, absolutePath, inPlace, outputDir, isFilesMode }) {
+  if (typeof absolutePath !== 'string' || !absolutePath.trim() || hasControlChars(absolutePath)) {
+    throw new Error('Invalid path parameter');
+  }
+  if (sourceDir !== undefined && sourceDir !== null && (typeof sourceDir !== 'string' || hasControlChars(sourceDir))) {
+    throw new Error('Invalid path parameter');
+  }
+  if (outputDir !== undefined && outputDir !== null && (typeof outputDir !== 'string' || hasControlChars(outputDir))) {
+    throw new Error('Invalid path parameter');
+  }
   if (inPlace) {
     return path.dirname(absolutePath);
+  }
+  if (!outputDir || !outputDir.trim()) {
+    throw new Error('Missing output directory');
   }
   if (isFilesMode) {
     return outputDir;
   }
+  const relCheck = path.relative(path.resolve(sourceDir), path.resolve(absolutePath));
+  if (!isContainedRel(relCheck)) {
+    throw new Error('Input path escapes source directory');
+  }
   const rel = path.relative(sourceDir, absolutePath);
   const relDir = path.dirname(rel);
-  return relDir === '.' ? outputDir : path.join(outputDir, relDir);
+  const targetDir = relDir === '.' ? outputDir : path.join(outputDir, relDir);
+  const outRel = path.relative(path.resolve(outputDir), path.resolve(targetDir));
+  if (outRel !== '' && !isContainedRel(outRel)) {
+    throw new Error('Output path escapes output directory');
+  }
+  return targetDir;
 }
 
 // ---------------------------------------------------------------------------
@@ -146,18 +263,15 @@ function findOptimalSplitColumn(rawPixels, width, height, searchPercent = 0.05) 
  */
 function normalizeCustomSplit(config) {
   if (typeof config === 'number') {
-    return { topRatio: config, bottomRatio: config, rotation: 0 };
+    const safeRatio = finiteOrDefault(config, 0.5);
+    const clamped = Math.max(0.05, Math.min(0.95, safeRatio));
+    return { topRatio: clamped, bottomRatio: clamped, rotation: 0 };
   }
   if (config && typeof config === 'object') {
-    const top = typeof config.topRatio === 'number'
-      ? config.topRatio
-      : (typeof config.top === 'number' ? config.top : (typeof config.ratio === 'number' ? config.ratio : 0.5));
-    const bottom = typeof config.bottomRatio === 'number'
-      ? config.bottomRatio
-      : (typeof config.bottom === 'number' ? config.bottom : (typeof config.ratio === 'number' ? config.ratio : top));
-    const rotation = typeof config.rotation === 'number'
-      ? config.rotation
-      : (typeof config.rotate === 'number' ? config.rotate : 0);
+    const fallbackRatio = finiteOrDefault(config.ratio, 0.5);
+    const top = finiteOrDefault(config.topRatio, finiteOrDefault(config.top, fallbackRatio));
+    const bottom = finiteOrDefault(config.bottomRatio, finiteOrDefault(config.bottom, finiteOrDefault(config.ratio, top)));
+    const rotation = finiteOrDefault(config.rotation, finiteOrDefault(config.rotate, 0));
     return {
       topRatio: Math.max(0.05, Math.min(0.95, top)),
       bottomRatio: Math.max(0.05, Math.min(0.95, bottom)),
@@ -179,6 +293,10 @@ async function splitImageWithSharp(
   if (!sharp) {
     throw new Error('sharp module is not available. Please reinstall the application.');
   }
+
+  await assertSafeInputFile(inputPath);
+  await assertSafeOutputTarget(outputPathA);
+  await assertSafeOutputTarget(outputPathB);
 
   const norm = normalizeCustomSplit(customConfig);
 
@@ -227,59 +345,89 @@ async function splitImageWithSharp(
 
   const srcExt = path.extname(inputPath);
 
-  // Ensure output directories exist
-  fs.mkdirSync(path.dirname(outputPathA), { recursive: true });
-  fs.mkdirSync(path.dirname(outputPathB), { recursive: true });
-
-  if (topX === bottomX) {
-    // Straight cut
-    const splitX = topX;
-    const leftCrop = { left: 0, top: 0, width: splitX, height };
-    const rightCrop = { left: splitX, top: 0, width: width - splitX, height };
-
-    const cropA = readingDirection === 'rtl' ? rightCrop : leftCrop;
-    const cropB = readingDirection === 'rtl' ? leftCrop : rightCrop;
-
-    await applyFormat(sharp(inputBuffer).extract(cropA), srcExt).toFile(outputPathA);
-    await applyFormat(sharp(inputBuffer).extract(cropB), srcExt).toFile(outputPathB);
-
-    return { splitX, topX, bottomX, width, height };
+  // Ensure output directories exist and are not symlinks
+  const dirA = path.dirname(outputPathA);
+  const dirB = path.dirname(outputPathB);
+  if (isSymlinkSync(dirA) || isSymlinkSync(dirB)) {
+    throw new Error('Refusing symlink output directory');
+  }
+  fs.mkdirSync(dirA, { recursive: true });
+  fs.mkdirSync(dirB, { recursive: true });
+  if (isSymlinkSync(dirA) || isSymlinkSync(dirB)) {
+    throw new Error('Refusing symlink output directory');
   }
 
-  // Slanted / diagonal cut
-  const leftWidth = Math.max(topX, bottomX);
-  const minX = Math.min(topX, bottomX);
-  const rightWidth = width - minX;
+  const makeTmpPart = (p, fmtExt) => {
+    const ext = fmtExt.startsWith('.') ? fmtExt : `.${fmtExt}`;
+    return `${p}.part-${process.pid}-${Date.now()}-${crypto.randomBytes(6).toString('hex')}${ext}`;
+  };
+  const outExt = outputFormat === 'original' ? (normalizeExt(srcExt) || '.jpg') : `.${outputFormat}`;
+  const tmpA = makeTmpPart(outputPathA, outExt);
+  const tmpB = makeTmpPart(outputPathB, outExt);
 
-  // Mask right side of seam on left half with white
-  const svgOverlayLeft = Buffer.from(`
-    <svg width="${leftWidth}" height="${height}">
-      <polygon points="${topX},0 ${leftWidth},0 ${leftWidth},${height} ${bottomX},${height}" fill="#ffffff" />
-    </svg>
-  `);
+  try {
+    if (topX === bottomX) {
+      // Straight cut
+      const splitX = topX;
+      const leftCrop = { left: 0, top: 0, width: splitX, height };
+      const rightCrop = { left: splitX, top: 0, width: width - splitX, height };
 
-  // Mask left side of seam on right half with white
-  const svgOverlayRight = Buffer.from(`
-    <svg width="${rightWidth}" height="${height}">
-      <polygon points="0,0 ${topX - minX},0 ${bottomX - minX},${height} 0,${height}" fill="#ffffff" />
-    </svg>
-  `);
+      const cropA = readingDirection === 'rtl' ? rightCrop : leftCrop;
+      const cropB = readingDirection === 'rtl' ? leftCrop : rightCrop;
 
-  const leftPipeline = sharp(inputBuffer)
-    .extract({ left: 0, top: 0, width: leftWidth, height })
-    .composite([{ input: svgOverlayLeft, top: 0, left: 0 }]);
+      await applyFormat(sharp(inputBuffer).extract(cropA), srcExt).toFile(tmpA);
+      await applyFormat(sharp(inputBuffer).extract(cropB), srcExt).toFile(tmpB);
+      await assertSafeOutputTarget(outputPathA);
+      await assertSafeOutputTarget(outputPathB);
+      fs.renameSync(tmpA, outputPathA);
+      fs.renameSync(tmpB, outputPathB);
 
-  const rightPipeline = sharp(inputBuffer)
-    .extract({ left: minX, top: 0, width: rightWidth, height })
-    .composite([{ input: svgOverlayRight, top: 0, left: 0 }]);
+      return { splitX, topX, bottomX, width, height };
+    }
 
-  const pipeA = readingDirection === 'rtl' ? rightPipeline : leftPipeline;
-  const pipeB = readingDirection === 'rtl' ? leftPipeline : rightPipeline;
+    // Slanted / diagonal cut
+    const leftWidth = Math.max(topX, bottomX);
+    const minX = Math.min(topX, bottomX);
+    const rightWidth = width - minX;
 
-  await applyFormat(pipeA, srcExt).toFile(outputPathA);
-  await applyFormat(pipeB, srcExt).toFile(outputPathB);
+    // Mask right side of seam on left half with white
+    const svgOverlayLeft = Buffer.from(`
+      <svg width="${leftWidth}" height="${height}">
+        <polygon points="${topX},0 ${leftWidth},0 ${leftWidth},${height} ${bottomX},${height}" fill="#ffffff" />
+      </svg>
+    `);
 
-  return { splitX: Math.round((topX + bottomX) / 2), topX, bottomX, width, height };
+    // Mask left side of seam on right half with white
+    const svgOverlayRight = Buffer.from(`
+      <svg width="${rightWidth}" height="${height}">
+        <polygon points="0,0 ${topX - minX},0 ${bottomX - minX},${height} 0,${height}" fill="#ffffff" />
+      </svg>
+    `);
+
+    const leftPipeline = sharp(inputBuffer)
+      .extract({ left: 0, top: 0, width: leftWidth, height })
+      .composite([{ input: svgOverlayLeft, top: 0, left: 0 }]);
+
+    const rightPipeline = sharp(inputBuffer)
+      .extract({ left: minX, top: 0, width: rightWidth, height })
+      .composite([{ input: svgOverlayRight, top: 0, left: 0 }]);
+
+    const pipeA = readingDirection === 'rtl' ? rightPipeline : leftPipeline;
+    const pipeB = readingDirection === 'rtl' ? leftPipeline : rightPipeline;
+
+    await applyFormat(pipeA, srcExt).toFile(tmpA);
+    await applyFormat(pipeB, srcExt).toFile(tmpB);
+    await assertSafeOutputTarget(outputPathA);
+    await assertSafeOutputTarget(outputPathB);
+    fs.renameSync(tmpA, outputPathA);
+    fs.renameSync(tmpB, outputPathB);
+
+    return { splitX: Math.round((topX + bottomX) / 2), topX, bottomX, width, height };
+  } catch (err) {
+    try { if (fs.existsSync(tmpA)) fs.unlinkSync(tmpA); } catch {}
+    try { if (fs.existsSync(tmpB)) fs.unlinkSync(tmpB); } catch {}
+    throw err;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -298,6 +446,10 @@ async function splitImageWithSharp(
  */
 async function splitImageWithJimp(inputPath, outputPathA, outputPathB, readingDirection, customConfig = null) {
   const Jimp = require('jimp');
+
+  await assertSafeInputFile(inputPath);
+  await assertSafeOutputTarget(outputPathA);
+  await assertSafeOutputTarget(outputPathB);
 
   let image = await Jimp.read(inputPath);
   const norm = normalizeCustomSplit(customConfig);
@@ -360,52 +512,77 @@ async function splitImageWithJimp(inputPath, outputPathA, outputPathB, readingDi
 
   logger.debug(`Jimp split column: topX=${topX}, bottomX=${bottomX}`);
 
-  // Ensure output directories exist
-  fs.mkdirSync(path.dirname(outputPathA), { recursive: true });
-  fs.mkdirSync(path.dirname(outputPathB), { recursive: true });
+  // Ensure output directories exist and are not symlinks
+  const dirA = path.dirname(outputPathA);
+  const dirB = path.dirname(outputPathB);
+  if (isSymlinkSync(dirA) || isSymlinkSync(dirB)) {
+    throw new Error('Refusing symlink output directory');
+  }
+  fs.mkdirSync(dirA, { recursive: true });
+  fs.mkdirSync(dirB, { recursive: true });
+  if (isSymlinkSync(dirA) || isSymlinkSync(dirB)) {
+    throw new Error('Refusing symlink output directory');
+  }
 
-  if (topX === bottomX) {
-    const leftImage = image.clone().crop(0, 0, topX, height);
-    const rightImage = image.clone().crop(topX, 0, width - topX, height);
+  const makeTmpPart = (p, fallbackExt) => {
+    const ext = path.extname(p) || fallbackExt || '.jpg';
+    return `${p}.part-${process.pid}-${Date.now()}-${crypto.randomBytes(6).toString('hex')}${ext}`;
+  };
+  const tmpA = makeTmpPart(outputPathA, '.jpg');
+  const tmpB = makeTmpPart(outputPathB, '.jpg');
 
-    const imageA = readingDirection === 'rtl' ? rightImage : leftImage;
-    const imageB = readingDirection === 'rtl' ? leftImage : rightImage;
+  try {
+    if (topX === bottomX) {
+      const leftImage = image.clone().crop(0, 0, topX, height);
+      const rightImage = image.clone().crop(topX, 0, width - topX, height);
 
-    await new Promise((resolve, reject) => {
-      imageA.write(outputPathA, (err) => (err ? reject(err) : resolve()));
-    });
-    await new Promise((resolve, reject) => {
-      imageB.write(outputPathB, (err) => (err ? reject(err) : resolve()));
-    });
-  } else {
-    const leftWidth = Math.max(topX, bottomX);
-    const minX = Math.min(topX, bottomX);
-    const rightWidth = width - minX;
+      const imageA = readingDirection === 'rtl' ? rightImage : leftImage;
+      const imageB = readingDirection === 'rtl' ? leftImage : rightImage;
 
-    const leftImage = image.clone().crop(0, 0, leftWidth, height);
-    const rightImage = image.clone().crop(minX, 0, rightWidth, height);
+      await new Promise((resolve, reject) => {
+        imageA.write(tmpA, (err) => (err ? reject(err) : resolve()));
+      });
+      await new Promise((resolve, reject) => {
+        imageB.write(tmpB, (err) => (err ? reject(err) : resolve()));
+      });
+    } else {
+      const leftWidth = Math.max(topX, bottomX);
+      const minX = Math.min(topX, bottomX);
+      const rightWidth = width - minX;
 
-    // White out outside the seam (0xFFFFFFFF = white in 32-bit RGBA)
-    for (let y = 0; y < height; y++) {
-      const seamX = Math.round(topX + (bottomX - topX) * (y / height));
-      for (let x = seamX; x < leftWidth; x++) {
-        leftImage.setPixelColor(0xFFFFFFFF, x, y);
+      const leftImage = image.clone().crop(0, 0, leftWidth, height);
+      const rightImage = image.clone().crop(minX, 0, rightWidth, height);
+
+      // White out outside the seam (0xFFFFFFFF = white in 32-bit RGBA)
+      for (let y = 0; y < height; y++) {
+        const seamX = Math.round(topX + (bottomX - topX) * (y / height));
+        for (let x = seamX; x < leftWidth; x++) {
+          leftImage.setPixelColor(0xFFFFFFFF, x, y);
+        }
+        const relSeamX = seamX - minX;
+        for (let x = 0; x < relSeamX; x++) {
+          rightImage.setPixelColor(0xFFFFFFFF, x, y);
+        }
       }
-      const relSeamX = seamX - minX;
-      for (let x = 0; x < relSeamX; x++) {
-        rightImage.setPixelColor(0xFFFFFFFF, x, y);
-      }
+
+      const imageA = readingDirection === 'rtl' ? rightImage : leftImage;
+      const imageB = readingDirection === 'rtl' ? leftImage : rightImage;
+
+      await new Promise((resolve, reject) => {
+        imageA.write(tmpA, (err) => (err ? reject(err) : resolve()));
+      });
+      await new Promise((resolve, reject) => {
+        imageB.write(tmpB, (err) => (err ? reject(err) : resolve()));
+      });
     }
-
-    const imageA = readingDirection === 'rtl' ? rightImage : leftImage;
-    const imageB = readingDirection === 'rtl' ? leftImage : rightImage;
-
-    await new Promise((resolve, reject) => {
-      imageA.write(outputPathA, (err) => (err ? reject(err) : resolve()));
-    });
-    await new Promise((resolve, reject) => {
-      imageB.write(outputPathB, (err) => (err ? reject(err) : resolve()));
-    });
+    await assertSafeOutputTarget(outputPathA);
+    await assertSafeOutputTarget(outputPathB);
+    fs.renameSync(tmpA, outputPathA);
+    fs.renameSync(tmpB, outputPathB);
+  } catch (err) {
+    try { if (fs.existsSync(tmpA)) fs.unlinkSync(tmpA); } catch {}
+    try { if (fs.existsSync(tmpB)) fs.unlinkSync(tmpB); } catch {}
+    throw err;
   }
 
   return { splitX: Math.round((topX + bottomX) / 2), topX, bottomX, width, height };
@@ -426,14 +603,16 @@ async function splitImageWithJimp(inputPath, outputPathA, outputPathB, readingDi
  * @param {number} [opts.maxDepth=5] Max recursion depth (5 = root + 4 subfolder levels: con, cháu, chắt, chút)
  * @returns {Promise<{ok: boolean, error?: string, images: Array, stats: object}>}
  */
-async function scanForSplit({
-  sourceDir,
-  sourceFiles,
-  minWidth = 1200,
-  ratioThreshold = 1.15,
-  includeSubfolders = true,
-  maxDepth = 5,
-} = {}) {
+async function scanForSplit(opts = {}) {
+  const safeOpts = opts && typeof opts === 'object' ? opts : {};
+  const {
+    sourceDir,
+    sourceFiles,
+    minWidth = 1200,
+    ratioThreshold = 1.15,
+    includeSubfolders = true,
+    maxDepth = 5,
+  } = safeOpts;
   let sorted = [];
   let root = null;
   const isFilesMode = Array.isArray(sourceFiles) && sourceFiles.length > 0;
@@ -441,8 +620,9 @@ async function scanForSplit({
   if (isFilesMode) {
     const valid = sourceFiles.filter((fp) => {
       try {
+        if (typeof fp !== 'string' || hasControlChars(fp)) return false;
         const ext = path.extname(fp);
-        return isImageExt(ext) && fs.existsSync(fp) && fs.statSync(fp).isFile();
+        return isImageExt(ext) && isSafeRegularFileSync(fp);
       } catch {
         return false;
       }
@@ -455,22 +635,35 @@ async function scanForSplit({
     });
     root = path.dirname(sorted[0]);
   } else {
+    if (sourceDir !== undefined && sourceDir !== null && (typeof sourceDir !== 'string' || hasControlChars(sourceDir))) {
+      return { ok: false, error: 'Thư mục không hợp lệ.', images: [], stats: {} };
+    }
     const dir = String(sourceDir || '').trim();
     if (!dir) {
       return { ok: false, error: 'Chưa chọn thư mục hoặc file ảnh.', images: [], stats: {} };
     }
     root = path.resolve(dir);
-    if (!fs.existsSync(root) || !fs.statSync(root).isDirectory()) {
+    if (hasUnsafeParentDir(root)) {
+      return { ok: false, error: 'Thư mục nguồn không hợp lệ (symlink).', images: [], stats: {} };
+    }
+    let rootStat = null;
+    try {
+      rootStat = fs.lstatSync(root);
+    } catch {
+      rootStat = null;
+    }
+    if (!rootStat || rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
       return { ok: false, error: 'Thư mục không tồn tại.', images: [], stats: {} };
     }
 
     const recursive = Boolean(includeSubfolders);
     const pattern = recursive ? IMAGE_GLOB_REC : IMAGE_GLOB;
-    const deep = recursive ? Math.max(1, Math.min(10, maxDepth)) : 1;
+    const deep = recursive ? Math.max(1, Math.min(10, Number(maxDepth) || 5)) : 1;
 
     const found = await fg.glob(pattern, {
       cwd: root,
       onlyFiles: true,
+      followSymbolicLinks: false,
       caseSensitiveMatch: false,
       absolute: true,
       dot: false,
@@ -492,6 +685,12 @@ async function scanForSplit({
   for (const absolutePath of sorted) {
     const ext = path.extname(absolutePath);
     if (!isImageExt(ext)) continue;
+
+    try {
+      await assertSafeInputFile(absolutePath);
+    } catch {
+      continue;
+    }
 
     const relativePath = isFilesMode ? path.basename(absolutePath) : path.relative(root, absolutePath);
     let width = 0;
@@ -559,18 +758,33 @@ function resetSplitCancel() {
  */
 async function splitDoublePages(opts = {}) {
   resetSplitCancel();
+  if (!opts || typeof opts !== 'object') {
+    return { ok: false, split: 0, copied: 0, failed: 0, cancelled: false, errors: [{ error: 'Tham số không hợp lệ.' }] };
+  }
+
+  if (
+    (opts.sourceDir !== undefined && opts.sourceDir !== null && (typeof opts.sourceDir !== 'string' || hasControlChars(opts.sourceDir)))
+    || (opts.outputDir !== undefined && opts.outputDir !== null && (typeof opts.outputDir !== 'string' || hasControlChars(opts.outputDir)))
+  ) {
+    return { ok: false, split: 0, copied: 0, failed: 0, cancelled: false, errors: [{ error: 'Tham số đường dẫn không hợp lệ.' }] };
+  }
 
   const isFilesMode = Array.isArray(opts.sourceFiles) && opts.sourceFiles.length > 0;
-  const sourceDir = isFilesMode && opts.sourceFiles[0]
-    ? path.dirname(path.resolve(opts.sourceFiles[0]))
-    : path.resolve(String(opts.sourceDir || '').trim());
-  const outputDir = opts.outputDir ? path.resolve(String(opts.outputDir).trim()) : null;
+  const firstValidFile = isFilesMode
+    ? opts.sourceFiles.find((f) => typeof f === 'string' && !hasControlChars(f) && f.trim())
+    : '';
+  const rawSourceDir = String(opts.sourceDir || '').trim();
+  const sourceDir = isFilesMode
+    ? (firstValidFile ? path.dirname(path.resolve(firstValidFile)) : '')
+    : (rawSourceDir ? path.resolve(rawSourceDir) : '');
+  const rawOutputDir = typeof opts.outputDir === 'string' ? opts.outputDir.trim() : '';
+  const outputDir = rawOutputDir ? path.resolve(rawOutputDir) : null;
   const readingDirection = opts.readingDirection === 'rtl' ? 'rtl' : 'ltr';
-  const minWidth = typeof opts.minWidth === 'number' ? opts.minWidth : 1200;
-  const ratioThreshold = typeof opts.ratioThreshold === 'number' ? opts.ratioThreshold : 1.15;
+  const minWidth = typeof opts.minWidth === 'number' && Number.isFinite(opts.minWidth) ? opts.minWidth : 1200;
+  const ratioThreshold = typeof opts.ratioThreshold === 'number' && Number.isFinite(opts.ratioThreshold) ? opts.ratioThreshold : 1.15;
   const outputFormat = String(opts.outputFormat || 'original').toLowerCase();
   const includeSubfolders = opts.includeSubfolders !== false;
-  const maxDepth = typeof opts.maxDepth === 'number' ? opts.maxDepth : 5;
+  const maxDepth = typeof opts.maxDepth === 'number' && Number.isFinite(opts.maxDepth) ? opts.maxDepth : 5;
   const excludedSplitPaths = new Set(
     Array.isArray(opts.excludedSplitPaths) ? opts.excludedSplitPaths : []
   );
@@ -581,6 +795,9 @@ async function splitDoublePages(opts = {}) {
   const onProgress = typeof opts.onProgress === 'function' ? opts.onProgress : () => {};
 
   const inPlace = !outputDir || (!isFilesMode && outputDir === sourceDir);
+  if (!inPlace && outputDir && (isSymlinkSync(outputDir) || hasUnsafeParentDir(outputDir))) {
+    return { ok: false, split: 0, copied: 0, failed: 0, cancelled: false, errors: [{ error: 'Refusing symlink output directory' }] };
+  }
 
   // Scan first
   const scan = await scanForSplit({
@@ -605,7 +822,13 @@ async function splitDoublePages(opts = {}) {
 
   // Create output dir if needed
   if (!inPlace && outputDir) {
+    if (isSymlinkSync(outputDir) || hasUnsafeParentDir(outputDir)) {
+      return { ok: false, split: 0, copied: 0, failed: 0, cancelled: false, errors: [{ relativePath: '', error: 'Refusing symlink output directory' }] };
+    }
     fs.mkdirSync(outputDir, { recursive: true });
+    if (isSymlinkSync(outputDir) || hasUnsafeParentDir(outputDir)) {
+      return { ok: false, split: 0, copied: 0, failed: 0, cancelled: false, errors: [{ relativePath: '', error: 'Refusing symlink output directory' }] };
+    }
   }
 
   const sharp = getSharp();
@@ -621,6 +844,7 @@ async function splitDoublePages(opts = {}) {
     onProgress({ done: i, total, currentFile: item.relativePath });
 
     try {
+      await assertSafeInputFile(item.absolutePath);
       const targetDir = resolveTargetDir({
         sourceDir,
         absolutePath: item.absolutePath,
@@ -628,6 +852,9 @@ async function splitDoublePages(opts = {}) {
         outputDir,
         isFilesMode,
       });
+      if (isSymlinkSync(targetDir) || hasUnsafeParentDir(targetDir)) {
+        throw new Error('Refusing symlink output directory');
+      }
 
       const shouldActuallySplit = item.willSplit && !excludedSplitPaths.has(item.absolutePath);
 
@@ -639,10 +866,14 @@ async function splitDoublePages(opts = {}) {
         const nameB = `${parsed.name}-b${outExt}`;
 
         fs.mkdirSync(targetDir, { recursive: true });
+        if (isSymlinkSync(targetDir) || hasUnsafeParentDir(targetDir)) {
+          throw new Error('Refusing symlink output directory');
+        }
         const pathA = path.join(targetDir, nameA);
         const pathB = path.join(targetDir, nameB);
 
-        const customConfig = customSplitPositions[item.absolutePath] != null
+        const hasCustom = Object.prototype.hasOwnProperty.call(customSplitPositions, item.absolutePath);
+        const customConfig = hasCustom && customSplitPositions[item.absolutePath] != null
           ? customSplitPositions[item.absolutePath]
           : null;
 
@@ -655,7 +886,9 @@ async function splitDoublePages(opts = {}) {
         // If in-place, remove the original double-page image
         if (inPlace) {
           try {
-            fs.unlinkSync(item.absolutePath);
+            if (!isSymlinkSync(item.absolutePath)) {
+              fs.unlinkSync(item.absolutePath);
+            }
           } catch (e) {
             logger.error(`Failed to remove original ${baseName}:`, e.message);
           }
@@ -667,7 +900,11 @@ async function splitDoublePages(opts = {}) {
         // Single page — copy to output if not in-place
         if (!inPlace && outputDir) {
           fs.mkdirSync(targetDir, { recursive: true });
+          if (isSymlinkSync(targetDir) || hasUnsafeParentDir(targetDir)) {
+            throw new Error('Refusing symlink output directory');
+          }
           const destPath = path.join(targetDir, baseName);
+          await assertSafeOutputTarget(destPath);
           fs.copyFileSync(item.absolutePath, destPath);
           copiedCount++;
           logger.debug(`Copied: ${item.relativePath}`);

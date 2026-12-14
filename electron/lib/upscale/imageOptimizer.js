@@ -1,9 +1,104 @@
 'use strict';
 
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
+const crypto = require('crypto');
 const sharp = require('sharp');
 const { warn, info } = require('../shared/logger');
+
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const MAX_IMAGE_INPUT_BYTES = 256 * 1024 * 1024;
+const VALID_FORMATS = new Set(['original', 'jpg', 'jpeg', 'webp', 'png']);
+const DARWIN_SYSTEM_SYMLINK_PARENTS = new Set(['/var', '/tmp', '/etc']);
+
+function hasUnsafeParentDir(targetPath) {
+  let cur = path.dirname(path.resolve(targetPath));
+  while (true) {
+    if (!((process.platform === 'darwin' || os.type() === 'Darwin') && DARWIN_SYSTEM_SYMLINK_PARENTS.has(cur))) {
+      try {
+        const st = fs.lstatSync(cur);
+        if (st.isSymbolicLink() || !st.isDirectory()) return true;
+      } catch (err) {
+        if (!err || err.code !== 'ENOENT') return true;
+      }
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return false;
+}
+
+async function isSymlinkAsync(p) {
+  try {
+    const st = await fs.promises.lstat(p);
+    return st.isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+async function isSafeRegularDirAsync(dirPath) {
+  try {
+    if (hasUnsafeParentDir(dirPath)) return false;
+    const st = await fs.promises.lstat(dirPath);
+    return !st.isSymbolicLink() && st.isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+async function ensureSafeDirAsync(dirPath, errorMessage) {
+  if (hasUnsafeParentDir(dirPath)) {
+    throw new Error(errorMessage);
+  }
+  try {
+    const st = await fs.promises.lstat(dirPath);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(errorMessage);
+    }
+  } catch (err) {
+    if (!err || err.code !== 'ENOENT') throw err;
+    await fs.promises.mkdir(dirPath, { recursive: true });
+  }
+  if (!(await isSafeRegularDirAsync(dirPath))) {
+    throw new Error(errorMessage);
+  }
+}
+
+function isSameFilePath(a, b) {
+  const ra = path.resolve(String(a || ''));
+  const rb = path.resolve(String(b || ''));
+  if (process.platform === 'win32' || process.platform === 'darwin') {
+    return ra.toLowerCase() === rb.toLowerCase();
+  }
+  return ra === rb;
+}
+
+async function copyFileAtomic(srcPath, destPath) {
+  const destDir = path.dirname(destPath);
+  if (
+    hasUnsafeParentDir(srcPath)
+    || hasUnsafeParentDir(destPath)
+    || await isSymlinkAsync(srcPath)
+    || await isSymlinkAsync(destPath)
+    || !(await isSafeRegularDirAsync(destDir))
+  ) {
+    throw new Error('Refusing to copy through symlink or non-directory');
+  }
+  const tmpCopy = `${destPath}.copy_${process.pid}_${crypto.randomBytes(6).toString('hex')}`;
+  try {
+    await fs.promises.copyFile(srcPath, tmpCopy);
+    if (await isSymlinkAsync(destPath) || !(await isSafeRegularDirAsync(destDir))) {
+      throw new Error('Refusing to copy through symlink or non-directory');
+    }
+    await fs.promises.rename(tmpCopy, destPath);
+  } catch (err) {
+    try { await fs.promises.rm(tmpCopy, { force: true }); } catch {}
+    throw err;
+  }
+}
 
 /**
  * Optimizes an upscaled image (Caesium Engine).
@@ -20,41 +115,141 @@ const { warn, info } = require('../shared/logger');
  * @returns {Promise<{success: boolean, fallbackCopied?: boolean, originalBytes: number, optimizedBytes: number, savedBytes: number, savedPercent: number, width?: number, height?: number, error?: string}>}
  */
 async function optimizeUpscaledImage(srcPath, destPath, options = {}) {
-  const enabled = options.enabled !== false;
-  const resizeRatio = Number(options.resizeRatio ?? 0.8);
-  const quality = Math.max(1, Math.min(100, Number(options.quality ?? 85)));
-
-  let origStat;
-  try {
-    origStat = await fs.promises.stat(srcPath);
-  } catch (err) {
-    origStat = { size: 0 };
-  }
-
-  // Ensure destination directory exists
-  const destDir = path.dirname(destPath);
-  if (!fs.existsSync(destDir)) {
-    await fs.promises.mkdir(destDir, { recursive: true });
-  }
-
-  // If compression is disabled, perform straight copy
-  if (!enabled) {
-    await fs.promises.copyFile(srcPath, destPath);
-    const destStat = await fs.promises.stat(destPath);
+  if (
+    typeof srcPath !== 'string'
+    || CONTROL_CHAR_RE.test(srcPath)
+    || !srcPath.trim()
+    || typeof destPath !== 'string'
+    || CONTROL_CHAR_RE.test(destPath)
+    || !destPath.trim()
+  ) {
     return {
-      success: true,
-      originalBytes: origStat.size,
-      optimizedBytes: destStat.size,
+      success: false,
+      fallbackCopied: false,
+      error: 'Invalid source or destination path',
+      originalBytes: 0,
+      optimizedBytes: 0,
       savedBytes: 0,
       savedPercent: 0,
     };
   }
 
-  const tempDest = `${destPath}.tmp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const opts = options && typeof options === 'object' ? options : {};
+  const enabled = opts.enabled !== false;
+  const parsedRatio = Number(opts.resizeRatio ?? 0.8);
+  const resizeRatio = Number.isFinite(parsedRatio) ? parsedRatio : 0.8;
+  const parsedQuality = Number(opts.quality ?? 85);
+  const quality = Number.isFinite(parsedQuality) ? Math.max(1, Math.min(100, Math.round(parsedQuality))) : 85;
+  const parsedMaxBytes = Number(opts.maxInputBytes);
+  const inputLimit = Number.isFinite(parsedMaxBytes) && parsedMaxBytes > 0
+    ? Math.min(MAX_IMAGE_INPUT_BYTES, Math.floor(parsedMaxBytes))
+    : MAX_IMAGE_INPUT_BYTES;
+  const cleanSrcPath = path.resolve(srcPath.trim());
+  const cleanDestPath = path.resolve(destPath.trim());
+  const samePath = isSameFilePath(cleanSrcPath, cleanDestPath);
+  const destDir = path.dirname(cleanDestPath);
+
+  if (
+    hasUnsafeParentDir(cleanSrcPath)
+    || hasUnsafeParentDir(cleanDestPath)
+    || await isSymlinkAsync(cleanSrcPath)
+    || await isSymlinkAsync(cleanDestPath)
+    || await isSymlinkAsync(destDir)
+  ) {
+    return {
+      success: false,
+      fallbackCopied: false,
+      error: 'Refusing to process symlinked path',
+      originalBytes: 0,
+      optimizedBytes: 0,
+      savedBytes: 0,
+      savedPercent: 0,
+    };
+  }
+
+  let origStat;
+  try {
+    origStat = await fs.promises.lstat(cleanSrcPath);
+    if (origStat.isSymbolicLink() || !origStat.isFile()) {
+      return {
+        success: false,
+        fallbackCopied: false,
+        error: 'Refusing to process non-regular source path',
+        originalBytes: 0,
+        optimizedBytes: 0,
+        savedBytes: 0,
+        savedPercent: 0,
+      };
+    }
+    if (origStat.size > inputLimit) {
+      return {
+        success: false,
+        fallbackCopied: false,
+        error: 'Source image exceeds maximum size limit',
+        originalBytes: origStat.size,
+        optimizedBytes: 0,
+        savedBytes: 0,
+        savedPercent: 0,
+      };
+    }
+  } catch (err) {
+    origStat = { size: 0 };
+  }
+
+  // Ensure destination directory exists
+  try {
+    await ensureSafeDirAsync(destDir, 'Refusing to process symlinked or non-directory path');
+  } catch (dirErr) {
+    return {
+      success: false,
+      fallbackCopied: false,
+      error: dirErr.message,
+      originalBytes: origStat.size,
+      optimizedBytes: 0,
+      savedBytes: 0,
+      savedPercent: 0,
+    };
+  }
+
+  // If compression is disabled, perform straight copy (or no-op if identical file)
+  if (!enabled) {
+    if (samePath) {
+      return {
+        success: true,
+        originalBytes: origStat.size,
+        optimizedBytes: origStat.size,
+        savedBytes: 0,
+        savedPercent: 0,
+      };
+    }
+    try {
+      await copyFileAtomic(cleanSrcPath, cleanDestPath);
+      const destStat = await fs.promises.stat(cleanDestPath);
+      return {
+        success: true,
+        originalBytes: origStat.size,
+        optimizedBytes: destStat.size,
+        savedBytes: 0,
+        savedPercent: 0,
+      };
+    } catch (err) {
+      return {
+        success: false,
+        fallbackCopied: false,
+        error: err.message,
+        originalBytes: origStat.size,
+        optimizedBytes: 0,
+        savedBytes: 0,
+        savedPercent: 0,
+      };
+    }
+  }
+
+  const tempDest = `${cleanDestPath}.tmp_${process.pid}_${crypto.randomBytes(6).toString('hex')}`;
 
   try {
     // Read to buffer first to avoid file-locking on Windows
-    const inputBuffer = await fs.promises.readFile(srcPath);
+    const inputBuffer = await fs.promises.readFile(cleanSrcPath);
     let pipeline = sharp(inputBuffer);
     const metadata = await pipeline.metadata();
 
@@ -73,8 +268,9 @@ async function optimizeUpscaledImage(srcPath, destPath, options = {}) {
     }
 
     // Determine target format from options or destination file extension
-    const destExt = path.extname(destPath).toLowerCase();
-    const optFormat = String(options.format || 'original').toLowerCase();
+    const destExt = path.extname(cleanDestPath).toLowerCase();
+    const rawOptFormat = String(opts.format || 'original').toLowerCase();
+    const optFormat = VALID_FORMATS.has(rawOptFormat) ? rawOptFormat : 'original';
     let format = optFormat !== 'original' ? optFormat : destExt.replace('.', '');
 
     // WebP specification caps maximum dimension at 16383px; fallback to JPEG if exceeded
@@ -102,9 +298,12 @@ async function optimizeUpscaledImage(srcPath, destPath, options = {}) {
 
     // Atomic write to temporary file first, then rename to destination
     await pipeline.toFile(tempDest);
-    await fs.promises.rename(tempDest, destPath);
+    if (await isSymlinkAsync(cleanDestPath) || !(await isSafeRegularDirAsync(destDir))) {
+      throw new Error('Refusing to overwrite symlinked or non-directory path');
+    }
+    await fs.promises.rename(tempDest, cleanDestPath);
 
-    const destStat = await fs.promises.stat(destPath);
+    const destStat = await fs.promises.stat(cleanDestPath);
     const savedBytes = Math.max(0, origStat.size - destStat.size);
     const savedPercent = origStat.size > 0 ? Math.round((savedBytes / origStat.size) * 100) : 0;
 
@@ -124,10 +323,10 @@ async function optimizeUpscaledImage(srcPath, destPath, options = {}) {
       }
     } catch {}
 
-    warn(`[CaesiumEngine] Failed to optimize image ${srcPath}: ${err.message}. Falling back.`);
+    warn(`[CaesiumEngine] Failed to optimize image ${cleanSrcPath}: ${err.message}. Falling back.`);
 
     // If optimizing in-place and failed, destPath was never truncated because we wrote to tempDest!
-    if (srcPath === destPath) {
+    if (samePath) {
       return {
         success: false,
         fallbackCopied: true,
@@ -140,8 +339,8 @@ async function optimizeUpscaledImage(srcPath, destPath, options = {}) {
     }
 
     try {
-      await fs.promises.copyFile(srcPath, destPath);
-      const destStat = await fs.promises.stat(destPath);
+      await copyFileAtomic(cleanSrcPath, cleanDestPath);
+      const destStat = await fs.promises.stat(cleanDestPath);
       return {
         success: false,
         fallbackCopied: true,
@@ -167,5 +366,6 @@ async function optimizeUpscaledImage(srcPath, destPath, options = {}) {
 
 module.exports = {
   optimizeUpscaledImage,
+  MAX_IMAGE_INPUT_BYTES,
 };
 

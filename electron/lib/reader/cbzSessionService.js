@@ -27,7 +27,36 @@
 
 const crypto = require('crypto');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
+
+const DARWIN_SYSTEM_SYMLINK_PARENTS = new Set(['/var', '/tmp', '/etc']);
+
+function hasUnsafeParentDir(targetPath) {
+  let cur = path.dirname(path.resolve(targetPath));
+  while (true) {
+    if (!((process.platform === 'darwin' || os.type() === 'Darwin') && DARWIN_SYSTEM_SYMLINK_PARENTS.has(cur))) {
+      try {
+        const st = fs.lstatSync(cur);
+        if (st.isSymbolicLink() || !st.isDirectory()) return true;
+      } catch (err) {
+        if (!err || err.code !== 'ENOENT') return true;
+      }
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return false;
+}
+
+function isSymlinkSync(targetPath) {
+  try {
+    return fs.lstatSync(targetPath).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
 const yauzl = require('yauzl');
 
 const { decodeEntryName } = require('./extractCbzWithEncoding');
@@ -39,6 +68,11 @@ const SESSION_URI_PREFIX = 'cbz-session://';
 /** Synthetic chapter folder when every image is at the archive root. Kept in
  * sync with the constant of the same name in loadCbzForOfflineRead.js. */
 const FLAT_CHAPTER_FOLDER = '_cbz_pages';
+const MAX_IMAGE_ENTRY_BYTES = 100 * 1024 * 1024;
+const MAX_COMICINFO_BYTES = 2 * 1024 * 1024;
+const MAX_ZIP_ENTRIES = 50_000;
+const MAX_OPEN_SESSIONS = 16;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 
 /** sessionId → { zipPath, zipfile, title, chapters: Map<folderBasename, ChapterState> } */
 const SESSIONS = new Map();
@@ -60,12 +94,14 @@ const SESSIONS = new Map();
 function isSessionUri(value) {
   return (
     typeof value === 'string' &&
+    !CONTROL_CHAR_RE.test(value) &&
     value.trim().startsWith(SESSION_URI_PREFIX)
   );
 }
 
 function sessionIdFromUri(value) {
-  const trimmed = String(value || '').trim();
+  if (typeof value !== 'string' || CONTROL_CHAR_RE.test(value)) return '';
+  const trimmed = value.trim();
   if (!trimmed.startsWith(SESSION_URI_PREFIX)) return '';
   return trimmed.slice(SESSION_URI_PREFIX.length);
 }
@@ -83,11 +119,16 @@ function mimeForBasename(name) {
   return 'image/jpeg';
 }
 
-/** Safe-decode + normalize an entry name to forward-slash form, no leading "../". */
+/** Safe-decode + normalize an entry name to forward-slash form, rejecting traversal/absolute paths. */
 function normalizedEntryName(entry) {
   const utf8Flag = Boolean(entry.generalPurposeBitFlag & 0x800);
   const decoded = decodeEntryName(entry.fileName, utf8Flag);
-  return decoded.replace(/\\/g, '/').replace(/^(\.\.\/|\/)+/, '');
+  if (!decoded || CONTROL_CHAR_RE.test(decoded)) return '';
+  const slashNorm = decoded.replace(/\\/g, '/');
+  if (slashNorm.startsWith('/') || /^[a-zA-Z]:\//.test(slashNorm)) return '';
+  const segments = slashNorm.split('/');
+  if (segments.some((seg) => seg === '..')) return '';
+  return slashNorm.replace(/^\/+/, '');
 }
 
 function isImageBasename(basename) {
@@ -190,14 +231,37 @@ function sortChapterFolderNames(names) {
   });
 }
 
-function readZipEntry(zipfile, entry) {
+function readZipEntry(zipfile, entry, maxBytes = MAX_COMICINFO_BYTES) {
+  const limit = Number.isFinite(Number(maxBytes)) && Number(maxBytes) > 0 ? Math.floor(Number(maxBytes)) : MAX_COMICINFO_BYTES;
+  if (Number.isFinite(entry?.uncompressedSize) && entry.uncompressedSize > limit) {
+    return Promise.reject(new Error('Entry exceeds max allowed size'));
+  }
   return new Promise((resolve, reject) => {
     zipfile.openReadStream(entry, (err, stream) => {
       if (err) return reject(err);
+      let settled = false;
+      let total = 0;
       const chunks = [];
-      stream.on('data', (c) => chunks.push(c));
-      stream.on('end', () => resolve(Buffer.concat(chunks)));
-      stream.on('error', reject);
+      const fail = (e) => {
+        if (settled) return;
+        settled = true;
+        try { stream.destroy(); } catch {}
+        reject(e);
+      };
+      stream.on('data', (c) => {
+        total += c.length;
+        if (total > limit) {
+          fail(new Error('Entry exceeds max allowed size'));
+          return;
+        }
+        chunks.push(c);
+      });
+      stream.on('end', () => {
+        if (settled) return;
+        settled = true;
+        resolve(Buffer.concat(chunks));
+      });
+      stream.on('error', fail);
     });
   });
 }
@@ -218,12 +282,28 @@ function openYauzl(cbzPath) {
 function collectAllEntries(zipfile) {
   return new Promise((resolve, reject) => {
     const entries = [];
-    zipfile.on('error', reject);
+    let settled = false;
+    zipfile.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
     zipfile.on('entry', (entry) => {
+      if (settled) return;
+      if (entries.length >= MAX_ZIP_ENTRIES) {
+        settled = true;
+        try { zipfile.close(); } catch {}
+        reject(new Error('CBZ archive exceeds max entry limit'));
+        return;
+      }
       entries.push(entry);
       zipfile.readEntry();
     });
-    zipfile.on('end', () => resolve(entries));
+    zipfile.on('end', () => {
+      if (settled) return;
+      settled = true;
+      resolve(entries);
+    });
     zipfile.readEntry();
   });
 }
@@ -236,15 +316,24 @@ function collectAllEntries(zipfile) {
  * @returns {Promise<{ok:boolean, error?:string, sessionId?:string, manga?:object, chapters?:Array}>}
  */
 async function openSession(cbzPath) {
-  const resolved = path.resolve(String(cbzPath || '').trim());
-  if (!resolved) return { ok: false, error: 'Đường dẫn CBZ trống.' };
-  if (!fs.existsSync(resolved)) return { ok: false, error: 'Không tìm thấy file CBZ.' };
+  if (typeof cbzPath !== 'string' || !cbzPath.trim()) {
+    return { ok: false, error: 'Đường dẫn CBZ trống.' };
+  }
+  if (CONTROL_CHAR_RE.test(cbzPath)) {
+    return { ok: false, error: 'Đường dẫn CBZ không hợp lệ.' };
+  }
+  const resolved = path.resolve(cbzPath.trim());
+  if (hasUnsafeParentDir(resolved)) {
+    return { ok: false, error: 'Đường dẫn CBZ đi qua thư mục symlink không hợp lệ.' };
+  }
   let st;
   try {
-    st = fs.statSync(resolved);
+    st = fs.lstatSync(resolved);
   } catch (e) {
+    if (e && e.code === 'ENOENT') return { ok: false, error: 'Không tìm thấy file CBZ.' };
     return { ok: false, error: String(e?.message || e) };
   }
+  if (st.isSymbolicLink()) return { ok: false, error: 'Không hỗ trợ symlink CBZ.' };
   if (!st.isFile()) return { ok: false, error: 'Không phải file CBZ.' };
 
   let zipfile;
@@ -264,6 +353,8 @@ async function openSession(cbzPath) {
 
   const imageEntries = [];
   for (const entry of rawEntries) {
+    const unixMode = (entry.externalFileAttributes >>> 16) & 0o170000;
+    if (unixMode === 0o120000) continue;
     const name = normalizedEntryName(entry);
     if (!name || name.endsWith('/')) continue;
     const segments = name.split('/').filter(Boolean);
@@ -342,6 +433,12 @@ async function openSession(cbzPath) {
     });
   }
 
+  while (SESSIONS.size >= MAX_OPEN_SESSIONS) {
+    const oldestId = SESSIONS.keys().next().value;
+    if (!oldestId) break;
+    closeSession(oldestId);
+  }
+
   SESSIONS.set(sessionId, {
     zipPath: resolved,
     zipfile,
@@ -387,16 +484,8 @@ function findEntryRef(session, folderBasename, fileName) {
   return null;
 }
 
-function readEntryStream(session, entry) {
-  return new Promise((resolve, reject) => {
-    session.zipfile.openReadStream(entry, (err, stream) => {
-      if (err) return reject(err);
-      const chunks = [];
-      stream.on('data', (c) => chunks.push(c));
-      stream.on('end', () => resolve(Buffer.concat(chunks)));
-      stream.on('error', reject);
-    });
-  });
+function readEntryStream(session, entry, maxBytes = MAX_IMAGE_ENTRY_BYTES) {
+  return readZipEntry(session.zipfile, entry, maxBytes);
 }
 
 /**
@@ -404,13 +493,17 @@ function readEntryStream(session, entry) {
  *
  * @returns {Promise<{ok:boolean, error?:string, buffer?:Buffer, mime?:string, fileName?:string}>}
  */
-async function readEntryBytes(sessionId, folderBasename, fileName) {
+async function readEntryBytes(sessionId, folderBasename, fileName, opts = {}) {
   const session = getSession(sessionId);
   if (!session) return { ok: false, error: 'Phiên CBZ không tồn tại.' };
   const ref = findEntryRef(session, folderBasename, fileName);
   if (!ref) return { ok: false, error: 'Không tìm thấy ảnh trong CBZ.' };
+  const rawLimit = opts && typeof opts === 'object' ? Number(opts.maxEntryBytes) : NaN;
+  const maxBytes = Number.isFinite(rawLimit) && rawLimit > 0
+    ? Math.min(Math.floor(rawLimit), MAX_IMAGE_ENTRY_BYTES)
+    : MAX_IMAGE_ENTRY_BYTES;
   try {
-    const buffer = await readEntryStream(session, ref.entry);
+    const buffer = await readEntryStream(session, ref.entry, maxBytes);
     if (!buffer || buffer.length === 0) {
       return { ok: false, error: 'Ảnh rỗng.' };
     }
@@ -432,18 +525,77 @@ async function materializeChapter(sessionId, folderBasename, destDir) {
   if (!session) return { ok: false, error: 'Phiên CBZ không tồn tại.' };
   const state = session.chaptersMap.get(String(folderBasename || '').trim());
   if (!state) return { ok: false, error: 'Chương không tồn tại trong CBZ.' };
-  const dir = String(destDir || '').trim();
-  if (!dir) return { ok: false, error: 'Thiếu thư mục đích.' };
+  if (typeof destDir !== 'string' || !destDir.trim() || CONTROL_CHAR_RE.test(destDir)) {
+    return { ok: false, error: 'Thư mục đích không hợp lệ.' };
+  }
+  const resolvedDir = path.resolve(destDir.trim());
   try {
-    await fs.promises.mkdir(dir, { recursive: true });
+    if (hasUnsafeParentDir(resolvedDir)) {
+      return { ok: false, error: 'Thư mục đích đi qua symlink không hợp lệ.' };
+    }
+    try {
+      const dirSt = await fs.promises.lstat(resolvedDir);
+      if (dirSt.isSymbolicLink() || !dirSt.isDirectory()) {
+        return { ok: false, error: 'Thư mục đích là symlink không hợp lệ.' };
+      }
+    } catch (statErr) {
+      if (statErr && statErr.code !== 'ENOENT') throw statErr;
+    }
+    await fs.promises.mkdir(resolvedDir, { recursive: true });
+    const postDirSt = await fs.promises.lstat(resolvedDir);
+    if (postDirSt.isSymbolicLink() || !postDirSt.isDirectory() || hasUnsafeParentDir(resolvedDir)) {
+      return { ok: false, error: 'Thư mục đích là symlink không hợp lệ.' };
+    }
     const written = [];
     for (const ref of state.files) {
+      const safeLeaf = path.basename(String(ref.fileName || ''));
+      if (!safeLeaf || safeLeaf === '.' || safeLeaf === '..' || safeLeaf !== ref.fileName) {
+        throw new Error(`Unsafe CBZ filename: ${ref.fileName}`);
+      }
+      const outPath = path.resolve(resolvedDir, safeLeaf);
+      const rel = path.relative(resolvedDir, outPath);
+      if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+        throw new Error(`Unsafe CBZ output path: ${ref.fileName}`);
+      }
+      try {
+        const outSt = await fs.promises.lstat(outPath);
+        if (outSt.isSymbolicLink()) {
+          throw new Error(`Refusing to overwrite symlink: ${ref.fileName}`);
+        }
+      } catch (outErr) {
+        if (outErr && outErr.code !== 'ENOENT') throw outErr;
+      }
       const buffer = await readEntryStream(session, ref.entry);
-      const outPath = path.join(dir, ref.fileName);
-      await fs.promises.writeFile(outPath, buffer);
+      const tmpPath = `${outPath}.part-${process.pid}-${Date.now()}-${crypto.randomBytes(6).toString('hex')}`;
+      let tmpCreated = false;
+      try {
+        await fs.promises.writeFile(tmpPath, buffer, { flag: 'wx', mode: 0o600 });
+        tmpCreated = true;
+        if (hasUnsafeParentDir(outPath)) {
+          throw new Error('Thư mục đích là symlink không hợp lệ.');
+        }
+        const dirStPreRename = await fs.promises.lstat(resolvedDir);
+        if (dirStPreRename.isSymbolicLink() || !dirStPreRename.isDirectory()) {
+          throw new Error('Thư mục đích là symlink không hợp lệ.');
+        }
+        try {
+          const outStPreRename = await fs.promises.lstat(outPath);
+          if (outStPreRename.isSymbolicLink()) {
+            throw new Error(`Refusing to overwrite symlink: ${ref.fileName}`);
+          }
+        } catch (outErr2) {
+          if (outErr2 && outErr2.code !== 'ENOENT') throw outErr2;
+        }
+        await fs.promises.rename(tmpPath, outPath);
+      } catch (writeErr) {
+        if (tmpCreated && !isSymlinkSync(tmpPath)) {
+          try { await fs.promises.rm(tmpPath, { force: true }); } catch {}
+        }
+        throw writeErr;
+      }
       written.push(ref.fileName);
     }
-    return { ok: true, dir, files: written };
+    return { ok: true, dir: resolvedDir, files: written };
   } catch (e) {
     return { ok: false, error: String(e?.message || e) };
   }
@@ -469,6 +621,10 @@ function closeAllSessions() {
 
 module.exports = {
   SESSION_URI_PREFIX,
+  MAX_IMAGE_ENTRY_BYTES,
+  MAX_COMICINFO_BYTES,
+  MAX_ZIP_ENTRIES,
+  MAX_OPEN_SESSIONS,
   isSessionUri,
   sessionIdFromUri,
   sessionUri,

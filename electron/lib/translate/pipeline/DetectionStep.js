@@ -16,6 +16,10 @@ const MODEL_INPUT_SIZE = 640;
 /** Confidence threshold mặc định cho comic text detector. */
 const DEFAULT_CONFIDENCE = 0.3;
 
+const MAX_IMAGE_PIXELS = 67_108_864;
+const MAX_RAW_DETECTIONS = 10_000;
+const MAX_FINAL_DETECTIONS = 500;
+
 /** Label names từ model. */
 const LABELS = ['bubble', 'text_bubble', 'text_free'];
 
@@ -32,6 +36,12 @@ class DetectionStep {
 
   /** Load model (lazy). */
   async _ensureSession() {
+    if (!this._ort || !this._ort.InferenceSession) {
+      throw new Error('ONNX Runtime unavailable');
+    }
+    if (typeof this._modelPath !== 'string' || !this._modelPath.trim() || this._modelPath.includes('\0')) {
+      throw new Error('Invalid detection model path');
+    }
     if (!this._session) {
       logger.info('[DetectionStep] Loading detection model...');
       this._session = await this._ort.InferenceSession.create(this._modelPath, {
@@ -51,7 +61,12 @@ class DetectionStep {
    *   bbox = [x, y, width, height] trong tọa độ ảnh gốc.
    */
   async detect(imageBuffer, options = {}) {
-    const confidence = options.confidenceThreshold || DEFAULT_CONFIDENCE;
+    if (!Buffer.isBuffer(imageBuffer) && !(imageBuffer instanceof Uint8Array)) {
+      throw new Error('Invalid image buffer');
+    }
+    const safeOpts = options && typeof options === 'object' ? options : {};
+    const rawConf = Number(safeOpts.confidenceThreshold);
+    const confidence = Number.isFinite(rawConf) && rawConf > 0 ? Math.min(1, rawConf) : DEFAULT_CONFIDENCE;
     const session = await this._ensureSession();
 
     // 1. Preprocess: resize + normalize
@@ -94,7 +109,12 @@ class DetectionStep {
     const boxes = results.boxes.data;
     const scores = results.scores.data;
     const labels = results.labels.data;
-    const numQueries = results.scores.dims ? results.scores.dims[1] : 300;
+    const numQueries = Math.min(
+      MAX_RAW_DETECTIONS,
+      Number(results.scores.dims?.[1]) || 300,
+      scores.length || 0,
+      Math.floor((boxes.length || 0) / 4)
+    );
 
     const rawDetections = [];
     const LABEL_NAMES = {
@@ -146,6 +166,9 @@ class DetectionStep {
     const metadata = await sharp(imageBuffer).metadata();
     const originalWidth = metadata.width;
     const originalHeight = metadata.height;
+    if (!originalWidth || !originalHeight || originalWidth * originalHeight > MAX_IMAGE_PIXELS) {
+      throw new Error('Invalid or oversized image dimensions');
+    }
 
     // Resize to model input size (letterbox)
     const resized = await sharp(imageBuffer)
@@ -171,8 +194,10 @@ class DetectionStep {
    * Post-process model output → bounding boxes cho YOLO models.
    */
   _postprocessYOLO(results, originalWidth, originalHeight, confidenceThreshold) {
+    if (!results || typeof results !== 'object') return [];
     const outputName = Object.keys(results)[0];
-    const output = results[outputName];
+    const output = outputName ? results[outputName] : null;
+    if (!output || !output.data || !Array.isArray(output.dims)) return [];
     const data = output.data;
     const dims = output.dims;
 
@@ -180,21 +205,21 @@ class DetectionStep {
 
     // Handle different output formats
     if (dims.length === 3 && dims[0] === 1) {
-      const numDetections = dims[2];
-      const numFields = dims[1];
+      const numDetections = Math.min(MAX_RAW_DETECTIONS, Number(dims[2]) || 0);
+      const numFields = Number(dims[1]) || 0;
 
       // Transposed format: [1, fields, detections]
       if (numFields <= 10 && numDetections > numFields) {
         for (let i = 0; i < numDetections; i++) {
-          const cx = data[0 * numDetections + i];
-          const cy = data[1 * numDetections + i];
-          const w = data[2 * numDetections + i];
-          const h = data[3 * numDetections + i];
+          const cx = data[0 * dims[2] + i];
+          const cy = data[1 * dims[2] + i];
+          const w = data[2 * dims[2] + i];
+          const h = data[3 * dims[2] + i];
 
           let bestScore = 0;
           let bestClass = 0;
           for (let c = 4; c < numFields; c++) {
-            const score = data[c * numDetections + i];
+            const score = data[c * dims[2] + i];
             if (score > bestScore) {
               bestScore = score;
               bestClass = c - 4;
@@ -222,7 +247,8 @@ class DetectionStep {
         }
       } else {
         // Standard format: [1, detections, fields]
-        for (let i = 0; i < dims[1]; i++) {
+        const rowLimit = Math.min(MAX_RAW_DETECTIONS, Number(dims[1]) || 0);
+        for (let i = 0; i < rowLimit; i++) {
           const offset = i * dims[2];
           const cx = data[offset + 0];
           const cy = data[offset + 1];
@@ -263,10 +289,20 @@ class DetectionStep {
    * - Các cột text Nhật trong cùng 1 bóng thoại được gom vào 1 khung thoại duy nhất.
    */
   _matchBubblesAndTexts(rawDetections, originalWidth, originalHeight) {
-    if (!rawDetections || rawDetections.length === 0) return [];
+    if (!Array.isArray(rawDetections) || rawDetections.length === 0) return [];
 
-    const bubbles = rawDetections.filter((d) => d.isBubble);
-    const texts = rawDetections.filter((d) => d.isText);
+    const validDetections = rawDetections.filter(
+      (d) =>
+        d &&
+        typeof d === 'object' &&
+        Array.isArray(d.bbox) &&
+        d.bbox.length === 4 &&
+        d.bbox.every((n) => Number.isFinite(Number(n)))
+    );
+    if (validDetections.length === 0) return [];
+
+    const bubbles = validDetections.filter((d) => d.isBubble);
+    const texts = validDetections.filter((d) => d.isText);
 
     // 1. NMS riêng cho bubbles và texts để loại bỏ duplicate boxes
     const cleanBubbles = this._nms(bubbles, 0.45);
@@ -395,7 +431,7 @@ class DetectionStep {
     // 4. Sắp xếp theo thứ tự đọc tự nhiên từ trên xuống dưới
     results.sort((a, b) => a.bbox[1] - b.bbox[1]);
 
-    return results;
+    return results.slice(0, MAX_FINAL_DETECTIONS);
   }
 
   /** Non-Maximum Suppression. */
@@ -437,10 +473,15 @@ class DetectionStep {
   /** Release model session. */
   async dispose() {
     if (this._session) {
-      await this._session.release();
+      const sess = this._session;
       this._session = null;
+      await sess.release();
     }
   }
 }
+
+DetectionStep.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS;
+DetectionStep.MAX_RAW_DETECTIONS = MAX_RAW_DETECTIONS;
+DetectionStep.MAX_FINAL_DETECTIONS = MAX_FINAL_DETECTIONS;
 
 module.exports = DetectionStep;

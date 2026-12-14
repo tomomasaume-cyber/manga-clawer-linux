@@ -1,3 +1,5 @@
+'use strict';
+
 /**
  * MoeTruyen IMGX transport carriers.
  *
@@ -16,13 +18,16 @@ const PNG_MAGIC = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
 const PNG_CARRIER_MARKER = 'IMGXPNG2';
 const PNG_CARRIER_HEADER_LENGTH = PNG_CARRIER_MARKER.length + 4 + 32;
 const WEBP_MAX_BYTES = 68157440;
+const MAX_PNG_CARRIER_BYTES = WEBP_MAX_BYTES;
+const MAX_CARRIER_PIXELS = 33554432;
 const WEBP_MAX_CHUNKS = 1024;
 const IMX4_MIN_PAYLOAD = 78;
 
 const toBuffer = (input) => {
   if (Buffer.isBuffer(input)) return input;
-  if (input instanceof Uint8Array) return Buffer.from(input.buffer, input.byteOffset, input.byteLength);
-  return Buffer.from(input);
+  if (ArrayBuffer.isView(input)) return Buffer.from(input.buffer, input.byteOffset, input.byteLength);
+  if (input instanceof ArrayBuffer) return Buffer.from(input);
+  return null;
 };
 
 /**
@@ -30,8 +35,8 @@ const toBuffer = (input) => {
  * @returns {boolean}
  */
 function isPngCarrier(bytes) {
-  const buf = toBuffer(bytes || Buffer.alloc(0));
-  if (buf.length < PNG_MAGIC.length) return false;
+  const buf = toBuffer(bytes);
+  if (!buf || buf.length < PNG_MAGIC.length) return false;
   for (let i = 0; i < PNG_MAGIC.length; i += 1) if (buf[i] !== PNG_MAGIC[i]) return false;
   return true;
 }
@@ -45,12 +50,27 @@ function isPngCarrier(bytes) {
  */
 async function unwrapPngCarrier(bytes) {
   const buf = toBuffer(bytes);
+  if (!buf) throw new Error('IMGX carrier input must be binary');
   if (!isPngCarrier(buf)) return buf;
+  if (buf.length > MAX_PNG_CARRIER_BYTES) throw new Error('IMGX pixel PNG input exceeds maximum size');
 
   // eslint-disable-next-line global-require
   const sharp = require('sharp');
-  const { data, info } = await sharp(buf).raw().toBuffer({ resolveWithObject: true });
-  const channels = info.channels;
+  const { data, info } = await sharp(buf, { limitInputPixels: MAX_CARRIER_PIXELS })
+    .raw()
+    .toBuffer({ resolveWithObject: true });
+  const channels = info && info.channels;
+  if (
+    (channels !== 3 && channels !== 4) ||
+    !Number.isInteger(info.width) ||
+    !Number.isInteger(info.height) ||
+    info.width <= 0 ||
+    info.height <= 0 ||
+    data.length < info.width * info.height * channels
+  ) {
+    throw new Error('IMGX pixel PNG channels invalid');
+  }
+
   const capacity = info.width * info.height * 3;
   if (capacity < PNG_CARRIER_HEADER_LENGTH) throw new Error('IMGX pixel PNG payload is too small');
 
@@ -64,7 +84,9 @@ async function unwrapPngCarrier(bytes) {
   }
   const lenOffset = PNG_CARRIER_MARKER.length;
   const length = (((rgbAt(lenOffset) << 24) >>> 0) | (rgbAt(lenOffset + 1) << 16) | (rgbAt(lenOffset + 2) << 8) | rgbAt(lenOffset + 3)) >>> 0;
-  if (PNG_CARRIER_HEADER_LENGTH + length > capacity) throw new Error('IMGX pixel PNG payload length is invalid');
+  if (length < 1 || length > WEBP_MAX_BYTES || PNG_CARRIER_HEADER_LENGTH + length > capacity) {
+    throw new Error('IMGX pixel PNG payload length is invalid');
+  }
 
   const digest = Buffer.alloc(32);
   for (let i = 0; i < 32; i += 1) digest[i] = rgbAt(lenOffset + 4 + i);
@@ -89,7 +111,9 @@ async function unwrapPngCarrier(bytes) {
  */
 function extractImx4Chunk(bytes) {
   const buf = toBuffer(bytes);
-  if (buf.length < 12 || buf.toString('latin1', 0, 4) !== 'RIFF' || buf.toString('latin1', 8, 12) !== 'WEBP') return null;
+  if (!buf || buf.length < 12 || buf.toString('latin1', 0, 4) !== 'RIFF' || buf.toString('latin1', 8, 12) !== 'WEBP') {
+    return null;
+  }
   if (buf.length > WEBP_MAX_BYTES || buf.readUInt32LE(4) + 8 !== buf.length) throw new Error('IMGX WebP container invalid');
 
   let found = null;
@@ -99,9 +123,10 @@ function extractImx4Chunk(bytes) {
     if (count > WEBP_MAX_CHUNKS || offset + 8 > buf.length) throw new Error('IMGX WebP chunks invalid');
     const size = buf.readUInt32LE(offset + 4);
     const dataStart = offset + 8;
+    if (size > WEBP_MAX_BYTES || size > buf.length - dataStart) throw new Error('IMGX WebP chunk truncated');
     const dataEnd = dataStart + size;
     const next = dataEnd + (size & 1);
-    if (next > buf.length) throw new Error('IMGX WebP chunk truncated');
+    if (next <= offset || next > buf.length) throw new Error('IMGX WebP chunk truncated');
     if (buf.toString('latin1', offset, offset + 4) === 'IMX4') {
       if (
         found ||

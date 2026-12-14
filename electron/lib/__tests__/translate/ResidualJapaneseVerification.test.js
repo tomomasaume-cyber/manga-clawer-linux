@@ -55,4 +55,50 @@ describe('Residual Japanese Verification', () => {
     expect(results.failedCount).toBe(2);
     expect(results.residualCount).toBe(2);
   });
+
+  test('TranslationStep catch block handles provider rejection without ReferenceError', async () => {
+    const mockProvider = {
+      name: 'mock',
+      translate: jest.fn().mockRejectedValue(new Error('API timeout')),
+    };
+
+    const step = new TranslationStep(mockProvider);
+    const ocrResults = [
+      { text: 'ありがとう', bbox: [0, 0, 10, 10], index: 0 },
+      { text: 'Hello', bbox: [0, 10, 10, 20], index: 1 },
+    ];
+
+    const results = await step.translate(ocrResults, 'ja', 'vi');
+
+    expect(results).toHaveLength(2);
+    expect(results[0].isTranslated).toBe(false);
+    expect(results[0].hasResidualJapanese).toBe(true);
+    expect(results[0].error).toContain('Timeout');
+    expect(results[1].isTranslated).toBe(false);
+    expect(results[1].hasResidualJapanese).toBe(false);
+    expect(results.translatedCount).toBe(0);
+    expect(results.failedCount).toBe(2);
+    expect(results.residualCount).toBe(1);
+    expect(results.isQuota).toBe(false);
+    expect(results.error).toContain('Timeout');
+  });
+
+  test('TranslationStep catch block classifies 429 quota error cleanly', async () => {
+    const quotaErr = Object.assign(new Error('429 Resource Exhausted'), { status: 429 });
+    const mockProvider = {
+      name: 'mock',
+      translate: jest.fn().mockRejectedValue(quotaErr),
+    };
+
+    const step = new TranslationStep(mockProvider);
+    const ocrResults = [
+      { text: 'こんにちは', bbox: [0, 0, 10, 10], index: 0 },
+    ];
+
+    const results = await step.translate(ocrResults, 'ja', 'vi');
+
+    expect(results.isQuota).toBe(true);
+    expect(results.quotaExceeded).toBe(true);
+    expect(results[0].error).toBe('429 Resource Exhausted');
+  });
 });

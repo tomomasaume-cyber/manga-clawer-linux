@@ -1,0 +1,1 @@
+function e(e){let t=String(e).replace(/^\/+/,``),n=import.meta&&`./`||`/`;return n.endsWith(`/`)||(n+=`/`),`${n}${t}`}export{e as t};

@@ -1,3 +1,5 @@
+'use strict';
+
 /**
  * OpenAIProvider — OpenAI API cho translation & OCR.
  *
@@ -11,6 +13,12 @@ const logger = require('../../shared/logger');
 
 const OPENAI_API_BASE = 'https://api.openai.com/v1';
 const DEFAULT_MODEL = 'gpt-4o-mini';
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const MAX_KEY_LEN = 512;
+const MAX_RESPONSE_BYTES = 10 * 1024 * 1024;
+const MAX_BODY_BYTES = 30 * 1024 * 1024;
+const MAX_OCR_IMAGE_BYTES = 20 * 1024 * 1024;
+const DISALLOWED_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 class OpenAIProvider extends BaseProvider {
   constructor(config = {}) {
@@ -28,7 +36,24 @@ class OpenAIProvider extends BaseProvider {
 
   _parseKeys() {
     const raw = this.config.apiKey || this.config.apiKeys || '';
-    return parseApiKeys(raw);
+    if (Array.isArray(raw)) {
+      return raw
+        .filter((k) => typeof k === 'string' && !CONTROL_CHAR_RE.test(k))
+        .map((k) => k.trim())
+        .filter((k) => Boolean(k) && k.length <= MAX_KEY_LEN);
+    }
+    return parseApiKeys(raw).filter((k) => !CONTROL_CHAR_RE.test(k) && k.length <= MAX_KEY_LEN);
+  }
+
+  _redactSecrets(text, activeKey = '') {
+    let out = String(text || '')
+      .replace(/(Bearer\s+)\S+/gi, '$1[REDACTED]')
+      .replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, '[REDACTED]');
+    const secrets = [activeKey, ...this._parseKeys()].filter(Boolean);
+    for (const s of secrets) {
+      out = out.split(s).join('[REDACTED]');
+    }
+    return out;
   }
 
   _maskKey(key) {
@@ -73,10 +98,14 @@ class OpenAIProvider extends BaseProvider {
   }
 
   async _postWithRetry(endpoint, data, retries = 3) {
+    if (typeof endpoint !== 'string' || !endpoint.startsWith('/') || endpoint.startsWith('//') || CONTROL_CHAR_RE.test(endpoint)) {
+      throw new Error('OpenAI endpoint không hợp lệ');
+    }
     const keys = this._parseKeys();
     if (keys.length === 0) throw new Error('OpenAI API key chưa được cấu hình');
 
-    const maxAttempts = Math.max(retries * 2, keys.length * 2);
+    const clampedRetries = Math.min(5, Math.max(1, Math.floor(Number(retries) || 3)));
+    const maxAttempts = Math.min(10, Math.max(clampedRetries * 2, Math.min(keys.length, 5) * 2));
 
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       const activeKey = this._getActiveApiKey();
@@ -87,6 +116,9 @@ class OpenAIProvider extends BaseProvider {
             'Content-Type': 'application/json',
           },
           timeout: 60_000,
+          maxRedirects: 0,
+          maxContentLength: MAX_RESPONSE_BYTES,
+          maxBodyLength: MAX_BODY_BYTES,
         });
       } catch (err) {
         const status = err.response?.status;
@@ -106,12 +138,19 @@ class OpenAIProvider extends BaseProvider {
           }
         }
 
+        if (err && typeof err.message === 'string') {
+          err.message = this._redactSecrets(err.message, activeKey);
+        }
+        if (err?.config?.headers?.Authorization) {
+          err.config.headers.Authorization = 'Bearer [REDACTED]';
+        }
         throw err;
       }
     }
   }
 
   async translate(regions, sourceLang, targetLang, customPrompt) {
+    if (!Array.isArray(regions) || regions.length === 0) return [];
     const keys = this._parseKeys();
     if (keys.length === 0) throw new Error('OpenAI API key chưa được cấu hình');
 
@@ -119,7 +158,8 @@ class OpenAIProvider extends BaseProvider {
     const srcName = langNames[sourceLang] || sourceLang;
     const tgtName = langNames[targetLang] || targetLang;
 
-    const segments = regions.map((r) => ({ id: r.index, text: r.text }));
+    const validRegions = regions.filter((r) => r && typeof r === 'object');
+    const segments = validRegions.map((r) => ({ id: r.index, text: r.text }));
 
     const systemPrompt = customPrompt || [
       `You are a professional manga translator specializing in ${srcName} to ${tgtName} translation.`,
@@ -157,35 +197,54 @@ class OpenAIProvider extends BaseProvider {
       const parsed = JSON.parse(text);
       const list = Array.isArray(parsed)
         ? parsed
-        : (parsed.translations || (typeof parsed === 'object' ? Object.entries(parsed).map(([k, v]) => ({ id: Number(k), text: v })) : []));
+        : (parsed && typeof parsed === 'object'
+          ? (Array.isArray(parsed.translations)
+            ? parsed.translations
+            : Object.entries(parsed)
+                .filter(([k]) => !DISALLOWED_KEYS.has(k) && /^\d+$/.test(k))
+                .map(([k, v]) => ({ id: Number(k), text: v })))
+          : []);
 
       list.forEach((item, idx) => {
         if (item && typeof item === 'object') {
           const id = item.id !== undefined ? Number(item.id) : segments[idx]?.id;
           const trans = typeof item.text === 'string' ? item.text : (item.translatedText || '');
-          if (id !== undefined && trans) translationMap.set(id, trans);
+          if (Number.isFinite(id) && trans) translationMap.set(id, trans);
         } else if (typeof item === 'string' && segments[idx]) {
           translationMap.set(segments[idx].id, item);
         }
       });
     } catch {
       const match = text.match(/\[[\s\S]*\]/);
-      const arr = match ? JSON.parse(match[0]) : [];
-      arr.forEach((trans, idx) => {
-        if (segments[idx]) translationMap.set(segments[idx].id, trans);
-      });
+      let arr = [];
+      try {
+        arr = match ? JSON.parse(match[0]) : [];
+      } catch {
+        arr = [];
+      }
+      if (Array.isArray(arr)) {
+        arr.forEach((trans, idx) => {
+          if (segments[idx]) translationMap.set(segments[idx].id, trans);
+        });
+      }
     }
 
     return regions.map((r) => {
-      const trans = translationMap.get(r.index);
+      const trans = r ? translationMap.get(r.index) : undefined;
       return {
-        index: r.index,
-        translatedText: (trans && String(trans).trim()) ? String(trans).trim() : r.text,
+        index: r?.index,
+        translatedText: (trans && String(trans).trim()) ? String(trans).trim() : (r?.text || ''),
       };
     });
   }
 
   async ocr(imageBuffer, language) {
+    if (!Buffer.isBuffer(imageBuffer) || imageBuffer.length === 0) {
+      throw new Error('Ảnh OCR không hợp lệ');
+    }
+    if (imageBuffer.length > MAX_OCR_IMAGE_BYTES) {
+      throw new Error('Ảnh OCR vượt quá dung lượng cho phép (tối đa 20 MB)');
+    }
     const keys = this._parseKeys();
     if (keys.length === 0) throw new Error('OpenAI API key chưa được cấu hình');
 
@@ -224,11 +283,14 @@ class OpenAIProvider extends BaseProvider {
         }, {
           headers: { 'Authorization': `Bearer ${key}`, 'Content-Type': 'application/json' },
           timeout: 12_000,
+          maxRedirects: 0,
+          maxContentLength: MAX_RESPONSE_BYTES,
+          maxBodyLength: MAX_BODY_BYTES,
         });
         results.push({ key, success: true });
       } catch (err) {
         const { formatProviderError } = require('./index');
-        const msg = formatProviderError(err, { model });
+        const msg = this._redactSecrets(formatProviderError(err, { model }), key);
         results.push({ key, success: false, error: msg });
       }
     }

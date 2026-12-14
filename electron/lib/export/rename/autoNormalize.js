@@ -1,6 +1,25 @@
 const path = require('path');
 
-function planAutoNormalize({ entries = [], find = '', replace = '' } = {}) {
+const MAX_NORMALIZE_ENTRIES = 20_000;
+
+function isSafeEntryName(name) {
+  if (typeof name !== 'string' || !name || name.length > 255 || /[\u0000-\u001f\u007f]/.test(name)) {
+    return false;
+  }
+  if (name === '.' || name === '..') return false;
+  if (name.includes('/') || name.includes('\\') || /^[a-zA-Z]:/.test(name)) return false;
+  return true;
+}
+
+function planAutoNormalize(opts) {
+  const safeOpts = opts && typeof opts === 'object' ? opts : {};
+  const rawEntries = Array.isArray(safeOpts.entries) ? safeOpts.entries : [];
+  const entries = rawEntries
+    .filter((e) => e && typeof e === 'object' && typeof e.name === 'string' && typeof e.absPath === 'string')
+    .slice(0, MAX_NORMALIZE_ENTRIES);
+  const find = safeOpts.find ?? '';
+  const replace = safeOpts.replace ?? '';
+
   const parent_groups = new Map();
   const state_list = entries.map((entry_value) => buildEntryState(entry_value, find, replace));
 
@@ -16,7 +35,11 @@ function planAutoNormalize({ entries = [], find = '', replace = '' } = {}) {
   }
 
   return state_list
-    .filter((entry_state) => entry_state.final_name !== entry_state.entry.name)
+    .filter(
+      (entry_state) =>
+        entry_state.final_name !== entry_state.entry.name &&
+        isSafeEntryName(entry_state.final_name)
+    )
     .map((entry_state) => {
       const parent_path = entry_state.entry.parentRel || '';
       const target_rel = parent_path ? path.join(parent_path, entry_state.final_name) : entry_state.final_name;
@@ -31,16 +54,17 @@ function planAutoNormalize({ entries = [], find = '', replace = '' } = {}) {
 }
 
 function buildEntryState(entry_value, find_value, replace_value) {
-  const original_base = entry_value.kind === 'file'
-    ? entry_value.name.slice(0, entry_value.name.length - entry_value.ext.length)
+  const ext = typeof entry_value.ext === 'string' ? entry_value.ext : '';
+  const original_base = entry_value.kind === 'file' && ext && entry_value.name.endsWith(ext)
+    ? entry_value.name.slice(0, entry_value.name.length - ext.length)
     : entry_value.name;
   const working_base = applyFindReplace(original_base, find_value, replace_value);
 
   return {
-    entry: entry_value,
+    entry: { ...entry_value, ext },
     working_base,
     final_base: working_base,
-    final_name: entry_value.kind === 'file' ? `${working_base}${entry_value.ext}` : working_base,
+    final_name: entry_value.kind === 'file' ? `${working_base}${ext}` : working_base,
     parsed_token: parseToken(working_base),
   };
 }
@@ -51,6 +75,7 @@ function applyFindReplace(input_value, find_value, replace_value) {
 }
 
 function parseToken(base_value) {
+  if (typeof base_value !== 'string') return null;
   const volume_match = /^(Vol\s+)(\d+)(\s*\()(\d+)(\))$/.exec(base_value);
   if (volume_match) {
     return {
@@ -262,4 +287,6 @@ module.exports = {
   applyFindReplace,
   parseToken,
   padInteger,
+  isSafeEntryName,
+  MAX_NORMALIZE_ENTRIES,
 };

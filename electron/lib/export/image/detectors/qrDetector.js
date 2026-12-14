@@ -1,6 +1,8 @@
 const { getSharp } = require('../../../shared/checkSharp');
 
-const DONATE_OR_GROUP_PATTERNS = [
+const MAX_QR_TEXT_LENGTH = 2048;
+
+const DONATE_OR_GROUP_PATTERNS = Object.freeze([
   /discord\.(gg|com)/i,
   /t\.me\//i,
   /facebook\.com/i,
@@ -13,7 +15,7 @@ const DONATE_OR_GROUP_PATTERNS = [
   /zalo\.me/i,
   /bank/i,
   /donate/i,
-];
+]);
 
 let cachedJsQr = undefined;
 function loadJsQr() {
@@ -47,8 +49,14 @@ async function detectQrCode(fileBuffer, options = {}) {
     const sharp = getSharp();
     if (!sharp) return { hasQr: false, error: 'Sharp unavailable' };
 
-    const maxWidth = Number.isFinite(options?.maxWidth) ? options.maxWidth : 640;
-    const maxHeight = Number.isFinite(options?.maxHeight) ? options.maxHeight : 1600;
+    const rawMaxWidth = Number(options?.maxWidth);
+    const rawMaxHeight = Number(options?.maxHeight);
+    const maxWidth = Number.isFinite(rawMaxWidth) && rawMaxWidth > 0
+      ? Math.min(2048, Math.max(64, Math.round(rawMaxWidth)))
+      : 640;
+    const maxHeight = Number.isFinite(rawMaxHeight) && rawMaxHeight > 0
+      ? Math.min(4096, Math.max(64, Math.round(rawMaxHeight)))
+      : 1600;
     const avgMean = options?.avgMean;
     const inversionAttempts = Number.isFinite(avgMean) && avgMean >= 150 ? 'dontInvert' : 'attemptBoth';
 
@@ -67,7 +75,7 @@ async function detectQrCode(fileBuffer, options = {}) {
       return { hasQr: false };
     }
 
-    const qrText = String(code.data).trim();
+    const qrText = String(code.data).trim().slice(0, MAX_QR_TEXT_LENGTH);
     if (qrText.length < 4) {
       return { hasQr: false };
     }
@@ -80,11 +88,12 @@ async function detectQrCode(fileBuffer, options = {}) {
       isDonateOrInvite,
     };
   } catch (err) {
-    return { hasQr: false, error: err.message };
+    return { hasQr: false, error: err?.message || String(err) };
   }
 }
 
 module.exports = {
   detectQrCode,
   DONATE_OR_GROUP_PATTERNS,
+  MAX_QR_TEXT_LENGTH,
 };

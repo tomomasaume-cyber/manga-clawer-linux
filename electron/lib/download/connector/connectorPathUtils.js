@@ -52,10 +52,18 @@ const {
  * const mangaDir = resolveMangaDir('/downloads', 'Very Long Title'.repeat(50));
  * // Returns: '/downloads/Very Long Title...' (truncated to 255 bytes)
  */
+function resolveSafeSegment(raw, maxLen = MAX_LENGTH_FOLDER_NAME, fallback = '') {
+  const formatted = formatFolderName(raw, maxLen);
+  if (formatted === '.' || formatted === '..') {
+    return fallback || '_';
+  }
+  return formatted;
+}
+
 function resolveMangaDir(baseSaveDir, mangaTitle) {
   return path.join(
     baseSaveDir,
-    formatFolderName(mangaTitle, MAX_LENGTH_FOLDER_NAME)
+    resolveSafeSegment(mangaTitle, MAX_LENGTH_FOLDER_NAME, '')
   );
 }
 
@@ -117,12 +125,25 @@ function resolveChapterDir(baseSaveDir, mangaTitle, chapterTitle, chapterFolderF
   if (isFlatChapterLayout(chapterFolderFormat)) {
     return mangaDir;
   }
-  const chapterFolder = formatChapterFolderName(chapterTitle, chapterFolderFormat);
-  const volStr = volume != null ? String(volume).trim() : '';
-  if (volStr && volStr.toLowerCase() !== 'none') {
-    return path.join(mangaDir, `Vol. ${volStr}`, chapterFolder);
+  let chapterFolder = formatChapterFolderName(chapterTitle, chapterFolderFormat);
+  if (!chapterFolder || chapterFolder === '.' || chapterFolder === '..') {
+    chapterFolder = 'Chapter';
   }
-  return path.join(mangaDir, chapterFolder);
+  const rawVol = volume != null ? String(volume).trim() : '';
+  const safeVol = rawVol
+    ? formatFolderName(rawVol, 64).replace(/^\.+|\.+$/g, '').trim()
+    : '';
+  let candidateDir;
+  if (safeVol && safeVol.toLowerCase() !== 'none') {
+    candidateDir = path.join(mangaDir, `Vol. ${safeVol}`, chapterFolder);
+  } else {
+    candidateDir = path.join(mangaDir, chapterFolder);
+  }
+  const rel = path.relative(path.resolve(mangaDir), path.resolve(candidateDir));
+  if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    return path.join(mangaDir, 'Chapter');
+  }
+  return candidateDir;
 }
 
 /**

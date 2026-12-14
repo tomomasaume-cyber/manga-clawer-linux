@@ -11,10 +11,51 @@ const { executeChain } = require('./executeChain');
 const { encodeFrame } = require('./encodeOutput');
 const { resolvePageNumber } = require('./pageNumber');
 
+const MAX_CONCURRENCY = 32;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const DARWIN_SYSTEM_SYMLINK_PARENTS = new Set(['/var', '/tmp', '/etc']);
+
+async function hasUnsafeParentDir(targetPath) {
+  let cur = path.dirname(path.resolve(targetPath));
+  while (true) {
+    const parent = path.dirname(cur);
+    if (parent === cur) return false;
+    if (process.platform === 'darwin' && DARWIN_SYSTEM_SYMLINK_PARENTS.has(cur)) {
+      cur = parent;
+      continue;
+    }
+    try {
+      const st = await fs.promises.lstat(cur);
+      if (st.isSymbolicLink() || !st.isDirectory()) return true;
+    } catch (err) {
+      if (err && err.code !== 'ENOENT') return true;
+    }
+    cur = parent;
+  }
+}
+
+async function assertNotSymlinkTarget(targetPath) {
+  try {
+    const st = await fs.promises.lstat(targetPath);
+    if (st.isSymbolicLink()) {
+      throw new Error('Refusing atomic write over symlink');
+    }
+  } catch (err) {
+    if (err && err.code !== 'ENOENT') throw err;
+  }
+}
+
 function samePath(a, b) {
   const ra = path.resolve(a);
   const rb = path.resolve(b);
   return process.platform === 'linux' ? ra === rb : ra.toLowerCase() === rb.toLowerCase();
+}
+
+function isContainedOrSamePath(baseDir, targetPath) {
+  const resolvedBase = path.resolve(baseDir);
+  const resolvedTarget = path.resolve(targetPath);
+  const rel = path.relative(resolvedBase, resolvedTarget);
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
 }
 
 function buildOutputName(absolutePath, suffix, ext) {
@@ -25,18 +66,24 @@ function buildOutputName(absolutePath, suffix, ext) {
 function resolveTargetDir(file, output) {
   if (output.inPlace || !output.outputDir) return path.dirname(file.absolutePath);
   const relDir = path.dirname(file.relativePath || path.basename(file.absolutePath));
-  return relDir === '.' ? output.outputDir : path.join(output.outputDir, relDir);
+  const targetDir = relDir === '.' ? output.outputDir : path.join(output.outputDir, relDir);
+  if (!isContainedOrSamePath(output.outputDir, targetDir)) {
+    throw new Error('INVALID_OUTPUT_PATH');
+  }
+  return targetDir;
 }
 
 function resolveConcurrency(concurrency, total, cpuCount = os.cpus().length || 1) {
+  const rawCpu = Number(cpuCount);
+  const safeCpu = Number.isFinite(rawCpu) && rawCpu > 0 ? Math.min(MAX_CONCURRENCY, Math.trunc(rawCpu)) : 1;
   let target;
   if (concurrency === 'max' || concurrency === 0) {
-    target = cpuCount;
+    target = safeCpu;
   } else if (Number.isInteger(Number(concurrency)) && Number(concurrency) > 0) {
-    target = Number(concurrency);
+    target = Math.min(MAX_CONCURRENCY, Number(concurrency));
   } else {
     // Tự động: tối ưu CPU đa nhân như XnConvert, chừa 1 core cho UI/OS nếu > 2 cores, kẹp 1..16
-    target = cpuCount <= 2 ? cpuCount : Math.min(16, cpuCount - 1);
+    target = safeCpu <= 2 ? safeCpu : Math.min(16, safeCpu - 1);
   }
   return Math.max(1, Math.min(target, total || 1));
 }
@@ -58,11 +105,33 @@ async function safeRename(tmp, targetPath, retries = 3) {
 }
 
 async function writeAtomic(targetPath, buffer) {
-  await fs.promises.mkdir(path.dirname(targetPath), { recursive: true });
-  const tmp = `${targetPath}.tmp-${crypto.randomUUID()}`;
+  if (typeof targetPath !== 'string' || CONTROL_CHAR_RE.test(targetPath) || !targetPath.trim()) {
+    throw new Error('Refusing atomic write into unsafe or symlinked path');
+  }
+  const cleanTarget = targetPath.trim();
+  if (await hasUnsafeParentDir(cleanTarget)) {
+    throw new Error('Refusing atomic write into unsafe or symlinked path');
+  }
+  const targetDir = path.dirname(cleanTarget);
   try {
-    await fs.promises.writeFile(tmp, buffer);
-    await safeRename(tmp, targetPath);
+    const preDir = await fs.promises.lstat(targetDir);
+    if (preDir.isSymbolicLink() || !preDir.isDirectory()) {
+      throw new Error('Refusing atomic write into symlinked or non-directory folder');
+    }
+  } catch (err) {
+    if (err && err.code !== 'ENOENT') throw err;
+  }
+  await fs.promises.mkdir(targetDir, { recursive: true });
+  const postDir = await fs.promises.lstat(targetDir);
+  if (!postDir || postDir.isSymbolicLink() || !postDir.isDirectory()) {
+    throw new Error('Refusing atomic write into symlinked or non-directory folder');
+  }
+  await assertNotSymlinkTarget(cleanTarget);
+  const tmp = `${cleanTarget}.tmp-${crypto.randomUUID()}`;
+  try {
+    await fs.promises.writeFile(tmp, buffer, { flag: 'wx', mode: 0o600 });
+    await assertNotSymlinkTarget(cleanTarget);
+    await safeRename(tmp, cleanTarget);
   } catch (err) {
     await fs.promises.rm(tmp, { force: true, recursive: true }).catch(() => {});
     throw err;
@@ -70,14 +139,33 @@ async function writeAtomic(targetPath, buffer) {
 }
 
 async function processFile(file, ctx, fileIndex) {
+  if (
+    !file ||
+    typeof file !== 'object' ||
+    typeof file.absolutePath !== 'string' ||
+    CONTROL_CHAR_RE.test(file.absolutePath) ||
+    !file.absolutePath.trim()
+  ) {
+    throw new Error('INVALID_FILE_ENTRY');
+  }
+  if (await hasUnsafeParentDir(file.absolutePath)) {
+    throw new Error('UNSUPPORTED_FILE');
+  }
+  const st = await fs.promises.lstat(file.absolutePath);
+  if (!st || st.isSymbolicLink() || !st.isFile()) {
+    throw new Error('UNSUPPORTED_FILE');
+  }
   const input = await fs.promises.readFile(file.absolutePath);
   const originalSize = input.length;
   const baseFrame = await frameFromInput(input);
   const pageNumber = resolvePageNumber(file.absolutePath, fileIndex);
+  const fileOverrides = Object.prototype.hasOwnProperty.call(ctx.overrides, file.absolutePath)
+    ? ctx.overrides[file.absolutePath]
+    : {};
   const { frames } = await executeChain({
     baseFrame,
     actions: ctx.actions,
-    fileOverrides: ctx.overrides[file.absolutePath] || {},
+    fileOverrides,
     isCancelled: ctx.isCancelled,
     context: { pageNumber, filePath: file.absolutePath, fileIndex },
   });
@@ -90,7 +178,11 @@ async function processFile(file, ctx, fileIndex) {
     const sizeBudget = isSingleOutput ? originalSize : Math.round(originalSize * 0.7);
     const encResult = await encodeFrame(frame, ctx.output, srcExt, sizeBudget);
     fileOptimizedBytes += (encResult.optimizedBytes || encResult.buffer.length);
-    encoded.push({ buffer: encResult.buffer, target: path.join(targetDir, buildOutputName(file.absolutePath, frame.suffix, encResult.ext)) });
+    const target = path.join(targetDir, buildOutputName(file.absolutePath, frame.suffix, encResult.ext));
+    if (!ctx.output.inPlace && !isContainedOrSamePath(ctx.output.outputDir, target)) {
+      throw new Error('INVALID_OUTPUT_PATH');
+    }
+    encoded.push({ buffer: encResult.buffer, target });
   }
   if (ctx.isCancelled()) throw new Error('CANCELLED');
 
@@ -100,33 +192,62 @@ async function processFile(file, ctx, fileIndex) {
     written.push(item.target);
   }
   if (ctx.output.inPlace && !written.some((p) => samePath(p, file.absolutePath))) {
-    await fs.promises.rm(file.absolutePath, { force: true });
+    try {
+      const rmStat = await fs.promises.lstat(file.absolutePath);
+      if (rmStat && !rmStat.isSymbolicLink() && rmStat.isFile()) {
+        await fs.promises.rm(file.absolutePath, { force: true });
+      }
+    } catch {}
   }
   return { written, originalBytes: originalSize, optimizedBytes: fileOptimizedBytes };
 }
 
-async function runPipeline({
-  files = [],
-  actions = [],
-  overrides = {},
-  output = {},
-  onProgress = () => {},
-  isCancelled = () => false,
-  concurrency,
-} = {}) {
-  const format = output.format || 'original';
+function clampQuality(val, fallback) {
+  const n = Number(val);
+  if (!Number.isFinite(n) || n <= 0) return fallback;
+  return Math.max(1, Math.min(100, Math.round(n)));
+}
+
+async function runPipeline(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const files = Array.isArray(opts.files) ? opts.files : [];
+  const rawOutput = opts.output && typeof opts.output === 'object' ? opts.output : {};
+  const progressFn = typeof opts.onProgress === 'function' ? opts.onProgress : () => {};
+  const cancelledFn = typeof opts.isCancelled === 'function' ? opts.isCancelled : () => false;
+  const safeOverrides = opts.overrides && typeof opts.overrides === 'object' ? opts.overrides : {};
+
+  if (typeof rawOutput.outputDir === 'string' && CONTROL_CHAR_RE.test(rawOutput.outputDir)) {
+    return { ok: false, error: 'INVALID_OUTPUT_DIR', done: 0, failed: [], outputs: [], cancelled: false };
+  }
+  const format = typeof rawOutput.format === 'string' && rawOutput.format.trim() ? rawOutput.format : 'original';
+  const defaultQuality = format === 'original' ? 100 : 90;
   const out = {
     format,
-    quality: Number(output.quality) || (format === 'original' ? 100 : 90),
-    resizePercent: output.resizePercent ?? null,
-    inPlace: Boolean(output.inPlace),
-    outputDir: output.outputDir ? String(output.outputDir) : '',
+    quality: clampQuality(rawOutput.quality, defaultQuality),
+    resizePercent: rawOutput.resizePercent ?? null,
+    inPlace: Boolean(rawOutput.inPlace),
+    outputDir: typeof rawOutput.outputDir === 'string' ? rawOutput.outputDir.trim() : '',
   };
   if (!out.inPlace && !out.outputDir) {
     return { ok: false, error: 'OUTPUT_DIR_REQUIRED', done: 0, failed: [], outputs: [], cancelled: false };
   }
+  if (!out.inPlace) {
+    if (await hasUnsafeParentDir(out.outputDir)) {
+      return { ok: false, error: 'INVALID_OUTPUT_DIR', done: 0, failed: [], outputs: [], cancelled: false };
+    }
+    try {
+      const outStat = await fs.promises.lstat(out.outputDir);
+      if (outStat.isSymbolicLink() || !outStat.isDirectory()) {
+        return { ok: false, error: 'INVALID_OUTPUT_DIR', done: 0, failed: [], outputs: [], cancelled: false };
+      }
+    } catch (err) {
+      if (err && err.code !== 'ENOENT') {
+        return { ok: false, error: 'INVALID_OUTPUT_DIR', done: 0, failed: [], outputs: [], cancelled: false };
+      }
+    }
+  }
 
-  const ctx = { actions: normalizeActions(actions), overrides: overrides || {}, output: out, isCancelled };
+  const ctx = { actions: normalizeActions(opts.actions), overrides: safeOverrides, output: out, isCancelled: cancelledFn };
   const total = files.length;
   const failed = [];
   const outputs = [];
@@ -137,17 +258,18 @@ async function runPipeline({
   let totalOptimizedBytes = 0;
 
   async function worker() {
-    while (!isCancelled()) {
+    while (!cancelledFn()) {
       const index = next++;
       if (index >= total) return;
       const file = files[index];
-      const label = file.relativePath || path.basename(file.absolutePath);
-      onProgress({
+      const filePath = file && typeof file === 'object' && typeof file.absolutePath === 'string' ? file.absolutePath : '';
+      const label = (file && file.relativePath) || (filePath ? path.basename(filePath) : `item-${index}`);
+      progressFn({
         phase: 'run',
         current: completed,
         total,
         file: label,
-        absolutePath: file.absolutePath,
+        absolutePath: filePath,
         status: 'processing',
       });
       try {
@@ -159,12 +281,12 @@ async function runPipeline({
         completed += 1;
         const fileSavedBytes = Math.max(0, fileRes.originalBytes - fileRes.optimizedBytes);
         const fileSavedPercent = fileRes.originalBytes > 0 ? Math.round((fileSavedBytes / fileRes.originalBytes) * 100) : 0;
-        onProgress({
+        progressFn({
           phase: 'run',
           current: completed,
           total,
           file: label,
-          absolutePath: file.absolutePath,
+          absolutePath: filePath,
           status: 'done',
           originalBytes: fileRes.originalBytes,
           optimizedBytes: fileRes.optimizedBytes,
@@ -176,14 +298,14 @@ async function runPipeline({
       } catch (err) {
         if (String(err?.message) === 'CANCELLED') return;
         const message = String(err?.message || err);
-        failed.push({ path: file.absolutePath, error: message });
+        failed.push({ path: filePath, error: message });
         completed += 1;
-        onProgress({ phase: 'run', current: completed, total, file: label, absolutePath: file.absolutePath, status: 'failed', error: message });
+        progressFn({ phase: 'run', current: completed, total, file: label, absolutePath: filePath, status: 'failed', error: message });
       }
     }
   }
 
-  const workers = resolveConcurrency(concurrency ?? output.concurrency, total);
+  const workers = resolveConcurrency(opts.concurrency ?? rawOutput.concurrency, total);
 
   // Tối ưu hoá luồng xử lý: gán 1 thread/image cho libvips để tránh lock contention giữa các worker song song
   let prevConcurrency;
@@ -207,7 +329,7 @@ async function runPipeline({
     done,
     failed,
     outputs,
-    cancelled: Boolean(isCancelled()),
+    cancelled: Boolean(cancelledFn()),
     totalOriginalBytes,
     totalOptimizedBytes,
     savedBytes: totalSavedBytes,
@@ -215,4 +337,13 @@ async function runPipeline({
   };
 }
 
-module.exports = { runPipeline, writeAtomic, safeRename, buildOutputName, samePath, resolveTargetDir, resolveConcurrency };
+module.exports = {
+  runPipeline,
+  writeAtomic,
+  safeRename,
+  buildOutputName,
+  samePath,
+  resolveTargetDir,
+  resolveConcurrency,
+  MAX_CONCURRENCY,
+};

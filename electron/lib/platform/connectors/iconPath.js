@@ -57,6 +57,7 @@ const ICON_MAP = {
   batcave: 'batcave.png',
   fanfox: 'fanfox.png',
   truyengg: 'truyengg.png',
+  tutien: 'tutien.png',
   baotangtruyen: 'baotangtruyen.png',
   nhattruyen: 'nhattruyen.png',
   asurascans: 'asurascans.png',
@@ -65,6 +66,16 @@ const ICON_MAP = {
   tcbscanmanga: 'tcbscanmanga.png',
   kingdomhoiquan: 'kingdomhoiquan.png',
   hoaphunglieunguyen: 'hoaphunglieunguyen.png',
+  monfanvn: 'monfanvn.png',
+  weebcentral: 'weebcentral.png',
+  mangakatana: 'mangakatana.png',
+  mgeko: 'mgeko.png',
+  hivetoons: 'hivetoons.png',
+  vortexscans: 'vortexscans.png',
+  demonicscans: 'demonicscans.png',
+  dynastyscans: 'dynastyscans.png',
+  tonarinoyj: 'tonarinoyj.png',
+  shonenjumpplus: 'shonenjumpplus.png',
 };
 
 /**

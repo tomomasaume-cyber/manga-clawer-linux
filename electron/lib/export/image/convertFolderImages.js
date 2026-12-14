@@ -1,13 +1,70 @@
 'use strict';
 
+const crypto = require('crypto');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const fg = require('fast-glob');
+
+const DARWIN_SYSTEM_SYMLINK_PARENTS = new Set(['/var', '/tmp', '/etc']);
+
+function isContainedRel(rel) {
+  return Boolean(rel) && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
 
 const IMAGE_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp', '.avif']);
 const TARGET_EXT = { jpg: '.jpg', png: '.png', webp: '.webp', original: 'original' };
 const IMAGE_GLOB = '*.{jpg,jpeg,png,webp,gif,bmp,avif}';
 const IMAGE_GLOB_REC = '**/*.{jpg,jpeg,png,webp,gif,bmp,avif}';
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const MAX_IMAGE_FILE_BYTES = 100 * 1024 * 1024;
+
+function hasControlChars(val) {
+  return typeof val === 'string' && CONTROL_CHAR_RE.test(val);
+}
+
+function isSymlinkPath(filePath) {
+  try {
+    return fs.lstatSync(filePath).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+function hasUnsafeParentDir(targetPath) {
+  let cur = path.dirname(path.resolve(targetPath));
+  while (true) {
+    if (!((process.platform === 'darwin' || os.type() === 'Darwin') && DARWIN_SYSTEM_SYMLINK_PARENTS.has(cur))) {
+      try {
+        const st = fs.lstatSync(cur);
+        if (st.isSymbolicLink() || !st.isDirectory()) return true;
+      } catch (err) {
+        if (!err || err.code !== 'ENOENT') return true;
+      }
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return false;
+}
+
+function isSafeRegularImageFile(filePath) {
+  if (typeof filePath !== 'string' || !filePath.trim() || hasControlChars(filePath)) {
+    return false;
+  }
+  const clean = filePath.trim();
+  if (hasUnsafeParentDir(clean)) {
+    return false;
+  }
+  try {
+    const st = fs.lstatSync(clean);
+    if (st.isSymbolicLink() || !st.isFile()) return false;
+    return st.size <= MAX_IMAGE_FILE_BYTES;
+  } catch {
+    return false;
+  }
+}
 
 function normalizeExt(ext) {
   const e = String(ext || '').toLowerCase();
@@ -29,6 +86,15 @@ function matchesTargetFormat(ext, targetFormat) {
 }
 
 function buildOutputPath({ sourceDir, absolutePath, sameAsSource, outputDir, targetFormat }) {
+  if (typeof absolutePath !== 'string' || !absolutePath.trim() || hasControlChars(absolutePath)) {
+    throw new Error('Invalid path parameter');
+  }
+  if (sourceDir !== undefined && sourceDir !== null && (typeof sourceDir !== 'string' || hasControlChars(sourceDir))) {
+    throw new Error('Invalid path parameter');
+  }
+  if (outputDir !== undefined && outputDir !== null && (typeof outputDir !== 'string' || hasControlChars(outputDir))) {
+    throw new Error('Invalid path parameter');
+  }
   const t = String(targetFormat || '').toLowerCase();
   const parsed = path.parse(absolutePath);
   const ext = t === 'original' ? parsed.ext : TARGET_EXT[t];
@@ -37,22 +103,53 @@ function buildOutputPath({ sourceDir, absolutePath, sameAsSource, outputDir, tar
   if (sameAsSource) {
     return path.join(parsed.dir, newBase);
   }
-  if (!sourceDir) {
-    return path.join(outputDir, newBase);
+  if (!outputDir || !outputDir.trim()) {
+    throw new Error('Missing output directory');
   }
-  const rel = path.relative(sourceDir, absolutePath);
-  const relDir = path.dirname(rel);
-  const outDir = relDir === '.' ? outputDir : path.join(outputDir, relDir);
-  return path.join(outDir, newBase);
+  let outPath;
+  if (!sourceDir) {
+    outPath = path.join(outputDir, newBase);
+  } else {
+    const relCheck = path.relative(path.resolve(sourceDir), path.resolve(absolutePath));
+    if (!isContainedRel(relCheck)) {
+      throw new Error('Input path escapes source directory');
+    }
+    const rel = path.relative(sourceDir, absolutePath);
+    const relDir = path.dirname(rel);
+    const outDir = relDir === '.' ? outputDir : path.join(outputDir, relDir);
+    outPath = path.join(outDir, newBase);
+  }
+  const outRel = path.relative(path.resolve(outputDir), path.resolve(outPath));
+  if (!isContainedRel(outRel)) {
+    throw new Error('Output path escapes output directory');
+  }
+  return outPath;
 }
 
-async function scanImageFolder({
-  sourceDir,
-  sourceFiles,
-  includeSubfolders = false,
-  targetFormat = 'png',
-} = {}) {
-  const isFilesMode = Array.isArray(sourceFiles) && sourceFiles.length > 0;
+function isSamePath(a, b) {
+  const pa = path.resolve(a);
+  const pb = path.resolve(b);
+  if (process.platform === 'win32' || process.platform === 'darwin') {
+    return pa.toLowerCase() === pb.toLowerCase();
+  }
+  return pa === pb;
+}
+
+async function scanImageFolder(opts = {}) {
+  const safeOpts = opts && typeof opts === 'object' ? opts : {};
+  const {
+    sourceDir,
+    sourceFiles,
+    includeSubfolders = false,
+    targetFormat = 'png',
+  } = safeOpts;
+  if (sourceDir !== undefined && sourceDir !== null && (typeof sourceDir !== 'string' || hasControlChars(sourceDir))) {
+    return { ok: false, error: 'Invalid source directory', images: [], skipped: [] };
+  }
+  const validSourceFiles = Array.isArray(sourceFiles)
+    ? sourceFiles.filter((filePath) => typeof filePath === 'string' && !hasControlChars(filePath) && filePath.trim())
+    : [];
+  const isFilesMode = validSourceFiles.length > 0;
   const source_value = String(sourceDir || '').trim();
 
   if (!isFilesMode && !source_value) {
@@ -63,17 +160,30 @@ async function scanImageFolder({
   let root = '';
 
   if (isFilesMode) {
-    found = sourceFiles.filter((filePath) => typeof filePath === 'string' && fs.existsSync(filePath));
+    found = validSourceFiles.filter((filePath) => isSafeRegularImageFile(filePath));
     root = source_value ? path.resolve(source_value) : '';
+    if (root && hasUnsafeParentDir(root)) {
+      return { ok: false, error: 'Invalid source directory', images: [], skipped: [] };
+    }
   } else {
     root = path.resolve(source_value);
-    if (!fs.existsSync(root) || !fs.statSync(root).isDirectory()) {
+    if (hasUnsafeParentDir(root)) {
+      return { ok: false, error: 'Invalid source directory', images: [], skipped: [] };
+    }
+    let rootStat = null;
+    try {
+      rootStat = fs.lstatSync(root);
+    } catch {
+      rootStat = null;
+    }
+    if (!rootStat || rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
       return { ok: false, error: 'Invalid source directory', images: [], skipped: [] };
     }
     const pattern = includeSubfolders ? IMAGE_GLOB_REC : IMAGE_GLOB;
     found = await fg.glob(pattern, {
       cwd: root,
       onlyFiles: true,
+      followSymbolicLinks: false,
       caseSensitiveMatch: false,
       absolute: true,
       dot: false,
@@ -84,6 +194,7 @@ async function scanImageFolder({
   const images = [];
   const skipped = [];
   for (const absolutePath of found.sort()) {
+    if (!isSafeRegularImageFile(absolutePath)) continue;
     const ext = path.extname(absolutePath);
     if (!isImageExt(ext)) continue;
     const relativePath = isFilesMode
@@ -122,18 +233,73 @@ function __resetSharpCacheForTests() {
 }
 
 async function encodeImageToFormat(inputPath, outputPath, targetFormat, deps = {}) {
+  if (
+    typeof inputPath !== 'string' || !inputPath.trim() || hasControlChars(inputPath)
+    || typeof outputPath !== 'string' || !outputPath.trim() || hasControlChars(outputPath)
+  ) {
+    throw new Error('Invalid path parameter');
+  }
+  if (isSymlinkPath(outputPath) || hasUnsafeParentDir(outputPath)) {
+    throw new Error('Refusing to overwrite symlink output path');
+  }
+  if (hasUnsafeParentDir(inputPath)) {
+    throw new Error('Refusing to read symlink or non-regular input file');
+  }
+
   const t = String(targetFormat || '').toLowerCase();
-  fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+  const safeDeps = deps && typeof deps === 'object' ? deps : {};
+  const useAtomicTemp = !safeDeps.getSharp && !safeDeps.getJimp;
+
+  let inStat = null;
+  try {
+    inStat = fs.lstatSync(inputPath);
+  } catch (err) {
+    if (!err || err.code !== 'ENOENT' || t === 'original' || useAtomicTemp) {
+      throw err || new Error('Input file not found');
+    }
+  }
+  if (inStat) {
+    if (inStat.isSymbolicLink() || !inStat.isFile()) {
+      throw new Error('Refusing to read symlink or non-regular input file');
+    }
+    if (inStat.size > MAX_IMAGE_FILE_BYTES) {
+      throw new Error('Input image exceeds maximum allowed size');
+    }
+  }
+
+  const outParentDir = path.dirname(outputPath);
+  if (isSymlinkPath(outParentDir) || hasUnsafeParentDir(outputPath)) {
+    throw new Error('Refusing symlink output directory');
+  }
+  fs.mkdirSync(outParentDir, { recursive: true });
+  if (isSymlinkPath(outParentDir) || hasUnsafeParentDir(outputPath)) {
+    throw new Error('Refusing symlink output directory');
+  }
+
+  const makeTmpPath = (extHint = '') => {
+    const ext = extHint || path.extname(outputPath) || '.img';
+    return `${outputPath}.part-${process.pid}-${Date.now()}-${crypto.randomBytes(6).toString('hex')}${ext}`;
+  };
 
   if (t === 'original') {
-    if (path.resolve(inputPath) !== path.resolve(outputPath)) {
-      fs.copyFileSync(inputPath, outputPath);
+    if (!isSamePath(inputPath, outputPath)) {
+      const tmp = makeTmpPath();
+      try {
+        fs.copyFileSync(inputPath, tmp);
+        if (isSymlinkPath(outParentDir) || isSymlinkPath(outputPath) || hasUnsafeParentDir(outputPath)) {
+          throw new Error('Refusing to overwrite symlink output path');
+        }
+        fs.renameSync(tmp, outputPath);
+      } catch (err) {
+        try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch {}
+        throw err;
+      }
     }
     return;
   }
 
-  const getSharp = deps.getSharp ?? getSharpDefault;
-  const getJimp = deps.getJimp ?? getJimpDefault;
+  const getSharp = safeDeps.getSharp ?? getSharpDefault;
+  const getJimp = safeDeps.getJimp ?? getJimpDefault;
 
   const sharpFn = getSharp();
   if (sharpFn) {
@@ -141,21 +307,35 @@ async function encodeImageToFormat(inputPath, outputPath, targetFormat, deps = {
     // which locks the file and prevents it from being moved to the trash afterwards.
     let inputArg = inputPath;
     try {
-      inputArg = await (deps.readFile ?? fs.promises.readFile)(inputPath);
+      inputArg = await (safeDeps.readFile ?? fs.promises.readFile)(inputPath);
     } catch {
       inputArg = inputPath;
     }
     const instance = sharpFn(inputArg);
-    if (t === 'png') {
-      await instance.png().toFile(outputPath);
-    } else if (t === 'jpg') {
-      await instance.jpeg({ quality: 100 }).toFile(outputPath);
-    } else if (t === 'webp') {
-      await instance.webp({ lossless: true }).toFile(outputPath);
-    } else {
-      throw new Error(`Unsupported target format: ${targetFormat}`);
+    const dest = useAtomicTemp ? makeTmpPath(TARGET_EXT[t] || '') : outputPath;
+    try {
+      if (t === 'png') {
+        await instance.png().toFile(dest);
+      } else if (t === 'jpg') {
+        await instance.jpeg({ quality: 100 }).toFile(dest);
+      } else if (t === 'webp') {
+        await instance.webp({ lossless: true }).toFile(dest);
+      } else {
+        throw new Error(`Unsupported target format: ${targetFormat}`);
+      }
+      if (useAtomicTemp) {
+        if (isSymlinkPath(outputPath) || hasUnsafeParentDir(outputPath)) {
+          throw new Error('Refusing to overwrite symlink output path');
+        }
+        fs.renameSync(dest, outputPath);
+      }
+      return { engine: 'sharp' };
+    } catch (err) {
+      if (useAtomicTemp) {
+        try { if (fs.existsSync(dest)) fs.unlinkSync(dest); } catch {}
+      }
+      throw err;
     }
-    return { engine: 'sharp' };
   }
 
   if (t === 'webp') {
@@ -170,14 +350,28 @@ async function encodeImageToFormat(inputPath, outputPath, targetFormat, deps = {
   }
 
   const jimpImg = await Jimp.read(inputPath);
-  if (t === 'jpg') {
-    await jimpImg.quality(100).writeAsync(outputPath);
-  } else if (t === 'png') {
-    await jimpImg.writeAsync(outputPath);
-  } else {
-    throw new Error(`Unsupported target format: ${targetFormat}`);
+  const dest = useAtomicTemp ? makeTmpPath(TARGET_EXT[t] || '') : outputPath;
+  try {
+    if (t === 'jpg') {
+      await jimpImg.quality(100).writeAsync(dest);
+    } else if (t === 'png') {
+      await jimpImg.writeAsync(dest);
+    } else {
+      throw new Error(`Unsupported target format: ${targetFormat}`);
+    }
+    if (useAtomicTemp) {
+      if (isSymlinkPath(outputPath) || hasUnsafeParentDir(outputPath)) {
+        throw new Error('Refusing to overwrite symlink output path');
+      }
+      fs.renameSync(dest, outputPath);
+    }
+    return { engine: 'jimp' };
+  } catch (err) {
+    if (useAtomicTemp) {
+      try { if (fs.existsSync(dest)) fs.unlinkSync(dest); } catch {}
+    }
+    throw err;
   }
-  return { engine: 'jimp' };
 }
 
 let convertCancelled = false;
@@ -192,15 +386,44 @@ function resetConvertFolderImagesCancel() {
 
 async function convertFolderImages(opts = {}) {
   resetConvertFolderImagesCancel();
+  if (!opts || typeof opts !== 'object') {
+    return {
+      ok: false,
+      error: 'Invalid parameters',
+      converted: 0,
+      skipped: 0,
+      failed: 0,
+      cancelled: false,
+      errors: [],
+      warnings: [],
+    };
+  }
+  if (
+    (opts.sourceDir !== undefined && opts.sourceDir !== null && (typeof opts.sourceDir !== 'string' || hasControlChars(opts.sourceDir)))
+    || (opts.outputDir !== undefined && opts.outputDir !== null && (typeof opts.outputDir !== 'string' || hasControlChars(opts.outputDir)))
+  ) {
+    return {
+      ok: false,
+      error: 'Invalid path parameter',
+      converted: 0,
+      skipped: 0,
+      failed: 0,
+      cancelled: false,
+      errors: [],
+      warnings: [],
+    };
+  }
   const sourceFiles = Array.isArray(opts.sourceFiles) ? opts.sourceFiles : [];
-  const isFilesMode = sourceFiles.length > 0;
+  const validSourceFiles = sourceFiles.filter((f) => typeof f === 'string' && !hasControlChars(f) && f.trim());
+  const isFilesMode = validSourceFiles.length > 0;
   const source_value = String(opts.sourceDir || '').trim();
   const output_value = String(opts.outputDir || '').trim();
   const sourceDir = source_value ? path.resolve(source_value) : '';
   const targetFormat = String(opts.targetFormat || 'png').toLowerCase();
   const sameAsSource = Boolean(opts.sameAsSource);
+  const firstValidFile = validSourceFiles[0] || '';
   const outputDir = sameAsSource
-    ? (sourceDir || (isFilesMode ? path.dirname(sourceFiles[0]) : ''))
+    ? (sourceDir || (firstValidFile ? path.dirname(path.resolve(firstValidFile)) : ''))
     : output_value ? path.resolve(output_value) : '';
   const includeSubfolders = Boolean(opts.includeSubfolders);
   const moveOriginalsToTrash = Boolean(opts.moveOriginalsToTrash);
@@ -212,6 +435,18 @@ async function convertFolderImages(opts = {}) {
     return {
       ok: false,
       error: 'Missing output directory',
+      converted: 0,
+      skipped: 0,
+      failed: 0,
+      cancelled: false,
+      errors: [],
+      warnings: [],
+    };
+  }
+  if (!sameAsSource && outputDir && (isSymlinkPath(outputDir) || hasUnsafeParentDir(outputDir))) {
+    return {
+      ok: false,
+      error: 'Refusing symlink output directory',
       converted: 0,
       skipped: 0,
       failed: 0,
@@ -258,7 +493,7 @@ async function convertFolderImages(opts = {}) {
         outputDir,
         targetFormat,
       });
-      if (path.resolve(outPath) === path.resolve(item.absolutePath)) {
+      if (isSamePath(outPath, item.absolutePath)) {
         continue;
       }
       await encode(item.absolutePath, outPath, targetFormat);

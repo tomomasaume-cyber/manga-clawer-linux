@@ -1,3 +1,5 @@
+'use strict';
+
 const fs = require('fs');
 const path = require('path');
 const { resolveMangaDir } = require('../../download/connector/connectorPathUtils');
@@ -6,10 +8,32 @@ const { listChapterImageFiles } = require('../../library/listChapterImageFiles')
 const { findLocalCoverInMangaDir } = require('../../library/findLocalCoverFile');
 
 const DB_FILENAME = 'download_db.json';
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const MAX_DB_BYTES = 20 * 1024 * 1024;
+
+function hasControlChars(val) {
+  return typeof val === 'string' && CONTROL_CHAR_RE.test(val);
+}
+
+function isSymlinkSync(targetPath) {
+  try {
+    return fs.lstatSync(targetPath).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+function isSafeLeafFilename(name) {
+  if (typeof name !== 'string' || hasControlChars(name)) return false;
+  const trimmed = name.trim();
+  if (!trimmed || trimmed === '.' || trimmed === '..') return false;
+  return !trimmed.includes('/') && !trimmed.includes('\\');
+}
 
 function isExistingDirectoryPath(targetPath) {
   try {
-    return fs.existsSync(targetPath) && fs.statSync(targetPath).isDirectory();
+    const st = fs.lstatSync(targetPath);
+    return !st.isSymbolicLink() && st.isDirectory();
   } catch {
     return false;
   }
@@ -127,17 +151,19 @@ function resolveExpectedImageCount(chapterEntry, requiredLen) {
  * @returns {boolean}
  */
 function completedPagesMatchDisk(chapterDir, chapterEntry) {
+  const resolvedChapterDir = path.resolve(chapterDir);
   const pages = chapterEntry.pages || [];
   let matched = 0;
   for (const p of pages) {
     if (!p || p.status !== 'completed') continue;
     const name = p.fileName;
-    if (!name || String(name).trim() === '') return false;
-    const fp = path.join(chapterDir, name);
+    if (!isSafeLeafFilename(name)) return false;
+    const fp = path.resolve(resolvedChapterDir, name);
+    const rel = path.relative(resolvedChapterDir, fp);
+    if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return false;
     try {
-      if (!fs.existsSync(fp)) return false;
-      const st = fs.statSync(fp);
-      if (st.size <= 0) return false;
+      const st = fs.lstatSync(fp);
+      if (st.isSymbolicLink() || !st.isFile() || st.size <= 0) return false;
       const fsz = Number(p.fileSize);
       if (Number.isFinite(fsz) && st.size !== fsz) return false;
     } catch {
@@ -149,11 +175,15 @@ function completedPagesMatchDisk(chapterDir, chapterEntry) {
 }
 
 function allRequiredFilesExistNonEmpty(chapterDir, filenames) {
+  const resolvedChapterDir = path.resolve(chapterDir);
   for (const name of filenames) {
-    const fp = path.join(chapterDir, name);
+    if (!isSafeLeafFilename(name)) return false;
+    const fp = path.resolve(resolvedChapterDir, name);
+    const rel = path.relative(resolvedChapterDir, fp);
+    if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return false;
     try {
-      if (!fs.existsSync(fp)) return false;
-      if (fs.statSync(fp).size <= 0) return false;
+      const st = fs.lstatSync(fp);
+      if (st.isSymbolicLink() || !st.isFile() || st.size <= 0) return false;
     } catch {
       return false;
     }
@@ -166,7 +196,8 @@ function readMangaSubdirs(mangaDir) {
     return fs.readdirSync(mangaDir).filter((name) => {
       if (name === DB_FILENAME || name.startsWith('.') || name.startsWith('._')) return false;
       try {
-        return fs.statSync(path.join(mangaDir, name)).isDirectory();
+        const st = fs.lstatSync(path.join(mangaDir, name));
+        return !st.isSymbolicLink() && st.isDirectory();
       } catch {
         return false;
       }
@@ -211,7 +242,8 @@ function findCandidateChapterFolders(mangaDir, chapterEntry) {
       }
       const pdf_path = path.join(chapterDir, required[0]);
       try {
-        if (fs.existsSync(pdf_path) && fs.statSync(pdf_path).size > 0) {
+        const pdfStat = fs.lstatSync(pdf_path);
+        if (!pdfStat.isSymbolicLink() && pdfStat.isFile() && pdfStat.size > 0) {
           out.push(d);
         }
       } catch {
@@ -302,7 +334,8 @@ function chapterDirHasNonEmptyListedImages(chapterDir, listed) {
   for (const name of listed.files) {
     try {
       const fp = path.join(chapterDir, name);
-      if (fs.existsSync(fp) && fs.statSync(fp).size > 0) return true;
+      const st = fs.lstatSync(fp);
+      if (!st.isSymbolicLink() && st.isFile() && st.size > 0) return true;
     } catch {
       /* skip */
     }
@@ -322,6 +355,7 @@ function chapterDirHasNonEmptyImagesInImmediateSubdirs(chapterDir) {
   }
   let subdirsWithImages = 0;
   for (const entry of entries) {
+    if (typeof entry.isSymbolicLink === 'function' && entry.isSymbolicLink()) continue;
     if (!entry.isDirectory()) continue;
     const name = String(entry.name || '');
     if (name.startsWith('.') || name.startsWith('._')) continue;
@@ -464,7 +498,8 @@ function detectWrappedRootDir(dir) {
   if (visible.length !== 1) return null;
   const candidate = path.join(dir, visible[0]);
   try {
-    if (fs.statSync(candidate).isDirectory()) return candidate;
+    const st = fs.lstatSync(candidate);
+    if (!st.isSymbolicLink() && st.isDirectory()) return candidate;
   } catch {
     /* */
   }
@@ -587,18 +622,18 @@ function attachOfflineMangaDirAbsolute(manga, mangaDir) {
  * @param {string} titleHint — tên gợi ý khi không có DB (thường là basename)
  */
 function loadOfflineMangaAtResolvedDirCore(mangaDir, titleHint) {
+  if (typeof mangaDir !== 'string' || hasControlChars(mangaDir) || !mangaDir.trim()) {
+    return { ok: false, error: 'Thiếu đường dẫn thư mục truyện.' };
+  }
   const mt = String(titleHint || path.basename(mangaDir) || '').trim();
   const resolved = resolveExistingMangaDirPath(mangaDir);
-  if (!fs.existsSync(resolved)) {
-    return { ok: false, error: 'Không tìm thấy thư mục truyện.' };
-  }
   let st;
   try {
-    st = fs.statSync(resolved);
+    st = fs.lstatSync(resolved);
   } catch {
-    return { ok: false, error: 'Không đọc được thư mục truyện.' };
+    return { ok: false, error: 'Không tìm thấy thư mục truyện.' };
   }
-  if (!st.isDirectory()) {
+  if (st.isSymbolicLink() || !st.isDirectory()) {
     return { ok: false, error: 'Không phải thư mục truyện.' };
   }
   if (isMultiMangaRootDir(resolved)) {
@@ -607,13 +642,17 @@ function loadOfflineMangaAtResolvedDirCore(mangaDir, titleHint) {
 
   const tryFromDb = () => {
     const dbFile = path.join(resolved, DB_FILENAME);
-    if (!fs.existsSync(dbFile)) return null;
     let parsed;
     try {
+      const dbStat = fs.lstatSync(dbFile);
+      if (dbStat.isSymbolicLink() || !dbStat.isFile() || dbStat.size > MAX_DB_BYTES) {
+        return null;
+      }
       parsed = JSON.parse(fs.readFileSync(dbFile, 'utf8'));
     } catch {
       return null;
     }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
     const record = parsed.chapters && typeof parsed.chapters === 'object' ? parsed.chapters : {};
     const mangaTitleFromDb = String(parsed.mangaTitle || '').trim() || mt;
     const mangaUrlFromDb = String(parsed.mangaUrl || '').trim();
@@ -729,7 +768,13 @@ function loadOfflineMangaAtResolvedDirCore(mangaDir, titleHint) {
 }
 
 function loadOfflineMangaAtResolvedDir(mangaDir, titleHint) {
+  if (typeof mangaDir !== 'string' || hasControlChars(mangaDir) || !mangaDir.trim()) {
+    return { ok: false, error: 'Thiếu đường dẫn thư mục truyện.' };
+  }
   const resolved = resolveExistingMangaDirPath(mangaDir);
+  if (isSymlinkSync(resolved)) {
+    return { ok: false, error: 'Không phải thư mục truyện.' };
+  }
   const wrapped = detectWrappedRootDir(resolved);
   if (wrapped) {
     const subChapters = scanChaptersFromImageFoldersOnly(wrapped);
@@ -751,8 +796,14 @@ function loadOfflineMangaAtResolvedDir(mangaDir, titleHint) {
  * @returns {{ ok: boolean, error?: string, manga?: object, chapters?: Array<{ url: string, title: string, folderBasename: string }> }}
  */
 function loadOfflineMangaFromDisk(baseSaveDir, mangaTitle) {
-  const base = String(baseSaveDir || '').trim();
-  const mt = String(mangaTitle || '').trim();
+  if (
+    typeof baseSaveDir !== 'string' || hasControlChars(baseSaveDir)
+    || typeof mangaTitle !== 'string' || hasControlChars(mangaTitle)
+  ) {
+    return { ok: false, error: 'Thiếu thư mục lưu hoặc tên truyện.' };
+  }
+  const base = baseSaveDir.trim();
+  const mt = mangaTitle.trim();
   if (!base || !mt) {
     return { ok: false, error: 'Thiếu thư mục lưu hoặc tên truyện.' };
   }
@@ -763,9 +814,10 @@ function loadOfflineMangaFromDisk(baseSaveDir, mangaTitle) {
   // Fallback: Nếu truyện nằm trong thư mục con cấp 1 (danh mục / multi-manga root)
   try {
     const resolvedBase = path.resolve(base);
-    if (fs.existsSync(resolvedBase)) {
+    if (!isSymlinkSync(resolvedBase) && fs.existsSync(resolvedBase)) {
       const entries = fs.readdirSync(resolvedBase, { withFileTypes: true });
       for (const entry of entries) {
+        if (typeof entry.isSymbolicLink === 'function' && entry.isSymbolicLink()) continue;
         if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
         const subDir = path.join(resolvedBase, entry.name);
         const candidateDir = resolveMangaDir(subDir, mt);
@@ -786,7 +838,10 @@ function loadOfflineMangaFromDisk(baseSaveDir, mangaTitle) {
  * Mở truyện offline theo đường dẫn tuyệt đối tới thư mục truyện (không cần nằm trong Save To).
  */
 function loadOfflineMangaFromAbsolutePath(absoluteMangaDir) {
-  const raw_input = String(absoluteMangaDir || '').trim();
+  if (typeof absoluteMangaDir !== 'string' || hasControlChars(absoluteMangaDir)) {
+    return { ok: false, error: 'Thiếu đường dẫn thư mục truyện.' };
+  }
+  const raw_input = absoluteMangaDir.trim();
   const raw = raw_input.replace(/^['"]|['"]$/g, '');
   if (!raw) {
     return { ok: false, error: 'Thiếu đường dẫn thư mục truyện.' };

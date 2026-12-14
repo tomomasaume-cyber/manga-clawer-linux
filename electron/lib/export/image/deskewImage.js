@@ -1,7 +1,13 @@
 'use strict';
 
+const crypto = require('crypto');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
+
+function isContainedRel(rel) {
+  return Boolean(rel) && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
 const fg = require('fast-glob');
 const logger = require('../../shared/logger').createLogger('DeskewImage');
 const { getSharp } = require('../../shared/checkSharp');
@@ -10,10 +16,109 @@ const IMAGE_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif', '.avif']);
 const IMAGE_GLOB = '*.{jpg,jpeg,png,webp,gif,avif}';
 const IMAGE_GLOB_REC = '**/*.{jpg,jpeg,png,webp,gif,avif}';
 const FORMAT_EXT = { jpg: '.jpg', png: '.png', webp: '.webp', original: null };
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const MAX_IMAGE_FILE_BYTES = 100 * 1024 * 1024;
+const DARWIN_SYSTEM_SYMLINK_PARENTS = new Set(['/var', '/tmp', '/etc']);
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+function hasControlChars(val) {
+  return typeof val === 'string' && CONTROL_CHAR_RE.test(val);
+}
+
+function isSymlinkSync(filePath) {
+  try {
+    return fs.lstatSync(filePath).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+function hasUnsafeParentDir(targetPath) {
+  let cur = path.dirname(path.resolve(targetPath));
+  while (true) {
+    if (!((process.platform === 'darwin' || os.type() === 'Darwin') && DARWIN_SYSTEM_SYMLINK_PARENTS.has(cur))) {
+      try {
+        const st = fs.lstatSync(cur);
+        if (st.isSymbolicLink() || !st.isDirectory()) return true;
+      } catch (err) {
+        if (!err || err.code !== 'ENOENT') return true;
+      }
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return false;
+}
+
+function isSafeRegularFileSync(filePath) {
+  if (typeof filePath !== 'string' || !filePath.trim() || hasControlChars(filePath)) {
+    return false;
+  }
+  const clean = filePath.trim();
+  if (hasUnsafeParentDir(clean)) {
+    return false;
+  }
+  try {
+    const st = fs.lstatSync(clean);
+    return !st.isSymbolicLink() && st.isFile() && st.size <= MAX_IMAGE_FILE_BYTES;
+  } catch {
+    return false;
+  }
+}
+
+async function assertSafeInputFile(filePath) {
+  if (typeof filePath !== 'string' || !filePath.trim() || hasControlChars(filePath)) {
+    throw new Error('Invalid input image path');
+  }
+  const clean = filePath.trim();
+  if (hasUnsafeParentDir(clean)) {
+    throw new Error('Refusing symlink or non-regular input file');
+  }
+  const st = await fs.promises.lstat(clean);
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new Error('Refusing symlink or non-regular input file');
+  }
+  if (st.size > MAX_IMAGE_FILE_BYTES) {
+    throw new Error('Input image exceeds maximum allowed size');
+  }
+  return st;
+}
+
+async function assertSafeOutputTarget(targetPath) {
+  if (typeof targetPath !== 'string' || !targetPath.trim() || hasControlChars(targetPath)) {
+    throw new Error('Invalid output path');
+  }
+  if (isSymlinkSync(path.dirname(targetPath)) || hasUnsafeParentDir(targetPath)) {
+    throw new Error('Refusing symlink output directory');
+  }
+  let st = null;
+  try {
+    st = await fs.promises.lstat(targetPath);
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return;
+    throw err;
+  }
+  if (st.isSymbolicLink()) {
+    throw new Error('Refusing to overwrite symlink output target');
+  }
+}
+
+function resolveSafeOutPath(outRoot, relPath) {
+  if (typeof relPath !== 'string' || !relPath.trim() || hasControlChars(relPath)) {
+    throw new Error('Invalid relative path');
+  }
+  const resolvedRoot = path.resolve(outRoot);
+  const resolvedOut = path.resolve(resolvedRoot, relPath);
+  const rel = path.relative(resolvedRoot, resolvedOut);
+  if (!isContainedRel(rel)) {
+    throw new Error('Output path escapes output directory');
+  }
+  return resolvedOut;
+}
 
 function normalizeExt(ext) {
   const e = String(ext || '').toLowerCase();
@@ -195,10 +300,11 @@ async function detectSkewAngleFromBuffer(input, { raw = null, label = 'buffer' }
 
 async function detectSkewAngle(imagePath) {
   try {
+    await assertSafeInputFile(imagePath);
     const inputBuffer = await fs.promises.readFile(imagePath);
     return await detectSkewAngleFromBuffer(inputBuffer, { label: path.basename(imagePath) });
   } catch (err) {
-    logger.error(`detectSkewAngle failed for ${path.basename(imagePath)}:`, err.message);
+    logger.error(`detectSkewAngle failed for ${path.basename(String(imagePath || ''))}:`, err.message);
     return { angle: 0, confidence: 0 };
   }
 }
@@ -280,6 +386,22 @@ function computeInscribedCrop(W, H, angleDeg) {
 // Deskew a single image
 // ---------------------------------------------------------------------------
 
+function isSamePath(a, b) {
+  const pa = path.resolve(a);
+  const pb = path.resolve(b);
+  if (process.platform === 'win32' || process.platform === 'darwin') {
+    return pa.toLowerCase() === pb.toLowerCase();
+  }
+  return pa === pb;
+}
+
+function makeTempPartPath(targetPath, extOverride = '') {
+  const dir = path.dirname(targetPath);
+  const ext = extOverride || path.extname(targetPath) || '.jpg';
+  const base = path.basename(targetPath, path.extname(targetPath));
+  return path.join(dir, `.${base}.part-${process.pid}-${Date.now()}-${crypto.randomBytes(6).toString('hex')}${ext}`);
+}
+
 /**
  * Deskew a single image: rotate by the given angle and optionally crop.
  *
@@ -297,16 +419,34 @@ async function deskewSingleImage(inputPath, outputPath, options = {}) {
     throw new Error('sharp module is not available. Please reinstall the application.');
   }
 
-  const angle = typeof options.angle === 'number' ? options.angle : 0;
-  const cropMode = options.cropMode || 'autoCrop';
-  const outputFormat = options.outputFormat || 'original';
+  await assertSafeInputFile(inputPath);
+  await assertSafeOutputTarget(outputPath);
+
+  const opts = options && typeof options === 'object' ? options : {};
+  const rawAngle = typeof opts.angle === 'number' && Number.isFinite(opts.angle) ? opts.angle : 0;
+  const angle = Math.max(-180, Math.min(180, rawAngle));
+  const cropMode = opts.cropMode || 'autoCrop';
+  const outputFormat = opts.outputFormat || 'original';
+
+  const outDir = path.dirname(outputPath);
+  await fs.promises.mkdir(outDir, { recursive: true });
+  await assertSafeOutputTarget(outputPath);
+
+  const srcExt = normalizeExt(path.extname(inputPath));
+  const outExt = determineOutputExt(srcExt, outputFormat);
 
   // No rotation needed
   if (Math.abs(angle) < 0.05) {
-    if (inputPath !== outputPath) {
-      const outDir = path.dirname(outputPath);
-      await fs.promises.mkdir(outDir, { recursive: true });
-      await fs.promises.copyFile(inputPath, outputPath);
+    if (!isSamePath(inputPath, outputPath)) {
+      const tmpCopy = makeTempPartPath(outputPath, outExt);
+      try {
+        await fs.promises.copyFile(inputPath, tmpCopy);
+        await assertSafeOutputTarget(outputPath);
+        await fs.promises.rename(tmpCopy, outputPath);
+      } catch (err) {
+        try { await fs.promises.unlink(tmpCopy); } catch {}
+        throw err;
+      }
     }
     return { ok: true, angle: 0, cropped: false };
   }
@@ -352,18 +492,18 @@ async function deskewSingleImage(inputPath, outputPath, options = {}) {
     }
   }
 
-  // Determine output format
-  const srcExt = normalizeExt(path.extname(inputPath));
-  const outExt = determineOutputExt(srcExt, outputFormat);
-
   // Apply output format
   pipeline = applyFormat(pipeline, outExt);
 
-  // Ensure output directory exists
-  const outDir = path.dirname(outputPath);
-  await fs.promises.mkdir(outDir, { recursive: true });
-
-  await pipeline.toFile(outputPath);
+  const tmpPath = makeTempPartPath(outputPath, outExt);
+  try {
+    await pipeline.toFile(tmpPath);
+    await assertSafeOutputTarget(outputPath);
+    await fs.promises.rename(tmpPath, outputPath);
+  } catch (err) {
+    try { await fs.promises.unlink(tmpPath); } catch {}
+    throw err;
+  }
 
   return { ok: true, angle, cropped };
 }
@@ -387,6 +527,10 @@ async function previewDeskew(imagePath, angle, cropMode = 'autoCrop') {
   }
 
   try {
+    await assertSafeInputFile(imagePath);
+    const safeAngle = typeof angle === 'number' && Number.isFinite(angle)
+      ? Math.max(-180, Math.min(180, angle))
+      : 0;
     const inputBuffer = await fs.promises.readFile(imagePath);
     const meta = await sharp(inputBuffer).metadata();
     const W = meta.width || 0;
@@ -415,16 +559,16 @@ async function previewDeskew(imagePath, angle, cropMode = 'autoCrop') {
       });
     }
 
-    if (Math.abs(angle) >= 0.05) {
-      pipeline = pipeline.rotate(angle, {
+    if (Math.abs(safeAngle) >= 0.05) {
+      pipeline = pipeline.rotate(safeAngle, {
         background,
         interpolator: sharp.interpolators?.nohalo || 'bicubic',
       });
 
-      if (cropMode === 'autoCrop' && Math.abs(angle) >= 0.1) {
+      if (cropMode === 'autoCrop' && Math.abs(safeAngle) >= 0.1) {
         const pW = Math.round(W * previewScale);
         const pH = Math.round(H * previewScale);
-        const crop = computeInscribedCrop(pW, pH, angle);
+        const crop = computeInscribedCrop(pW, pH, safeAngle);
         if (crop.width > 0 && crop.height > 0) {
           pipeline = pipeline.extract({
             left: crop.left,
@@ -445,7 +589,7 @@ async function previewDeskew(imagePath, angle, cropMode = 'autoCrop') {
 
     return { ok: true, dataUrl };
   } catch (err) {
-    logger.error(`previewDeskew failed for ${path.basename(imagePath)}:`, err.message);
+    logger.error(`previewDeskew failed for ${path.basename(String(imagePath || ''))}:`, err.message);
     return { ok: false, error: err.message };
   }
 }
@@ -464,13 +608,15 @@ async function previewDeskew(imagePath, angle, cropMode = 'autoCrop') {
  * @param {boolean} [options.autoDetect=true] — whether to run auto-detect on each image
  * @returns {Promise<{ ok: boolean, images: Array, stats: object }>}
  */
-async function scanForDeskew({
-  sourceDir,
-  sourceFiles,
-  includeSubfolders = true,
-  maxDepth = 5,
-  autoDetect = true,
-} = {}) {
+async function scanForDeskew(opts = {}) {
+  const safeOpts = opts && typeof opts === 'object' ? opts : {};
+  const {
+    sourceDir,
+    sourceFiles,
+    includeSubfolders = true,
+    maxDepth = 5,
+    autoDetect = true,
+  } = safeOpts;
   let sorted = [];
   let root = null;
   const isFilesMode = Array.isArray(sourceFiles) && sourceFiles.length > 0;
@@ -478,8 +624,9 @@ async function scanForDeskew({
   if (isFilesMode) {
     const valid = sourceFiles.filter((fp) => {
       try {
+        if (typeof fp !== 'string' || hasControlChars(fp)) return false;
         const ext = path.extname(fp);
-        return isImageExt(ext) && fs.existsSync(fp) && fs.statSync(fp).isFile();
+        return isImageExt(ext) && isSafeRegularFileSync(fp);
       } catch {
         return false;
       }
@@ -492,22 +639,35 @@ async function scanForDeskew({
     });
     root = path.dirname(sorted[0]);
   } else {
+    if (sourceDir !== undefined && sourceDir !== null && (typeof sourceDir !== 'string' || hasControlChars(sourceDir))) {
+      return { ok: false, error: 'Thư mục không hợp lệ.', images: [], stats: {} };
+    }
     const dir = String(sourceDir || '').trim();
     if (!dir) {
       return { ok: false, error: 'Chưa chọn thư mục hoặc file ảnh.', images: [], stats: {} };
     }
     root = path.resolve(dir);
-    if (!fs.existsSync(root) || !fs.statSync(root).isDirectory()) {
+    if (hasUnsafeParentDir(root)) {
+      return { ok: false, error: 'Thư mục nguồn không hợp lệ (symlink).', images: [], stats: {} };
+    }
+    let rootStat = null;
+    try {
+      rootStat = fs.lstatSync(root);
+    } catch {
+      rootStat = null;
+    }
+    if (!rootStat || rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
       return { ok: false, error: 'Thư mục không tồn tại.', images: [], stats: {} };
     }
 
     const recursive = Boolean(includeSubfolders);
     const pattern = recursive ? IMAGE_GLOB_REC : IMAGE_GLOB;
-    const deep = recursive ? Math.max(1, Math.min(10, maxDepth)) : 1;
+    const deep = recursive ? Math.max(1, Math.min(10, Number(maxDepth) || 5)) : 1;
 
     const found = await fg.glob(pattern, {
       cwd: root,
       onlyFiles: true,
+      followSymbolicLinks: false,
       caseSensitiveMatch: false,
       absolute: true,
       dot: false,
@@ -538,6 +698,7 @@ async function scanForDeskew({
     let confidence = 0;
 
     try {
+      await assertSafeInputFile(absolutePath);
       if (sharp) {
         const inputBuffer = await fs.promises.readFile(absolutePath);
         const meta = await sharp(inputBuffer).metadata();
@@ -552,6 +713,7 @@ async function scanForDeskew({
       }
     } catch (e) {
       logger.error(`Failed to process ${relativePath}:`, e.message);
+      continue;
     }
 
     const needsDeskew = Math.abs(detectedAngle) > SKEW_THRESHOLD;
@@ -609,21 +771,40 @@ function resetDeskewCancel() {
  * @param {(progress: object) => void} [opts.onProgress]
  * @returns {Promise<{ ok: boolean, deskewed: number, skipped: number, failed: number, cancelled: boolean, errors: Array }>}
  */
-async function deskewBatch({
-  sourceDir,
-  sourceFiles,
-  outputDir = null,
-  cropMode = 'autoCrop',
-  outputFormat = 'original',
-  includeSubfolders = true,
-  maxDepth = 5,
-  excludedPaths = [],
-  customAngles = {},
-  onProgress,
-} = {}) {
+async function deskewBatch(opts = {}) {
   resetDeskewCancel();
 
-  const inPlace = !outputDir;
+  if (!opts || typeof opts !== 'object') {
+    return { ok: false, deskewed: 0, skipped: 0, failed: 0, cancelled: false, errors: [{ error: 'Tham số không hợp lệ.' }] };
+  }
+
+  const {
+    sourceDir,
+    sourceFiles,
+    outputDir = null,
+    cropMode = 'autoCrop',
+    outputFormat = 'original',
+    includeSubfolders = true,
+    maxDepth = 5,
+    excludedPaths = [],
+    customAngles = {},
+    onProgress,
+  } = opts;
+
+  if (
+    (sourceDir !== undefined && sourceDir !== null && (typeof sourceDir !== 'string' || hasControlChars(sourceDir)))
+    || (outputDir !== undefined && outputDir !== null && (typeof outputDir !== 'string' || hasControlChars(outputDir)))
+  ) {
+    return { ok: false, deskewed: 0, skipped: 0, failed: 0, cancelled: false, errors: [{ error: 'Tham số đường dẫn không hợp lệ.' }] };
+  }
+
+  const cleanOutputDir = typeof outputDir === 'string' ? outputDir.trim() : '';
+  const inPlace = !cleanOutputDir;
+  const outRoot = inPlace ? null : path.resolve(cleanOutputDir);
+  if (!inPlace && (isSymlinkSync(outRoot) || hasUnsafeParentDir(outRoot))) {
+    return { ok: false, deskewed: 0, skipped: 0, failed: 0, cancelled: false, errors: [{ error: 'Refusing symlink output directory' }] };
+  }
+
   const scan = await scanForDeskew({
     sourceDir,
     sourceFiles,
@@ -636,8 +817,7 @@ async function deskewBatch({
     return { ok: false, deskewed: 0, skipped: 0, failed: 0, cancelled: false, errors: [{ error: scan.error }] };
   }
 
-  const outRoot = inPlace ? null : path.resolve(String(outputDir).trim());
-  const excludedSet = new Set(excludedPaths);
+  const excludedSet = new Set(Array.isArray(excludedPaths) ? excludedPaths : []);
 
   let deskewed = 0;
   let skipped = 0;
@@ -667,8 +847,11 @@ async function deskewBatch({
       // Copy to output if not in-place
       if (!inPlace) {
         try {
-          const outPath = path.join(outRoot, rel);
+          const outPath = resolveSafeOutPath(outRoot, rel);
+          await assertSafeInputFile(item.absolutePath);
+          await assertSafeOutputTarget(outPath);
           await fs.promises.mkdir(path.dirname(outPath), { recursive: true });
+          await assertSafeOutputTarget(outPath);
           await fs.promises.copyFile(item.absolutePath, outPath);
         } catch (e) {
           logger.error(`Failed to copy excluded ${rel}:`, e.message);
@@ -678,17 +861,23 @@ async function deskewBatch({
     }
 
     // Determine angle: user override > auto-detected
-    const angle = typeof customAngles[item.absolutePath] === 'number'
-      ? customAngles[item.absolutePath]
-      : item.detectedAngle;
+    const hasCustomAngle = customAngles && typeof customAngles === 'object'
+      && Object.prototype.hasOwnProperty.call(customAngles, item.absolutePath)
+      && typeof customAngles[item.absolutePath] === 'number'
+      && Number.isFinite(customAngles[item.absolutePath]);
+    const rawAngle = hasCustomAngle ? customAngles[item.absolutePath] : item.detectedAngle;
+    const angle = Math.max(-180, Math.min(180, rawAngle));
 
     // Skip if angle is negligible
     if (Math.abs(angle) < 0.1) {
       skipped++;
       if (!inPlace) {
         try {
-          const outPath = path.join(outRoot, rel);
+          const outPath = resolveSafeOutPath(outRoot, rel);
+          await assertSafeInputFile(item.absolutePath);
+          await assertSafeOutputTarget(outPath);
           await fs.promises.mkdir(path.dirname(outPath), { recursive: true });
+          await assertSafeOutputTarget(outPath);
           await fs.promises.copyFile(item.absolutePath, outPath);
         } catch (e) {
           logger.error(`Failed to copy straight ${rel}:`, e.message);
@@ -702,31 +891,28 @@ async function deskewBatch({
     const outExt = determineOutputExt(srcExt, outputFormat);
     const baseName = path.basename(rel, path.extname(rel));
     const outRel = path.join(path.dirname(rel), `${baseName}${outExt}`);
-    const outPath = inPlace
-      ? path.join(path.dirname(item.absolutePath), `${baseName}${outExt}`)
-      : path.join(outRoot, outRel);
+    let outPath = null;
 
     try {
-      // If in-place and format changes, we'll write to a temp file first
+      outPath = inPlace
+        ? path.join(path.dirname(item.absolutePath), `${baseName}${outExt}`)
+        : resolveSafeOutPath(outRoot, outRel);
+
+      // deskewSingleImage writes atomically via .part temp file + rename
       if (inPlace && outExt !== srcExt) {
-        const tmpPath = `${item.absolutePath}.deskew.tmp`;
-        await deskewSingleImage(item.absolutePath, tmpPath, {
+        await deskewSingleImage(item.absolutePath, outPath, {
           angle,
           cropMode,
           outputFormat,
         });
-        // Remove original and rename temp
+        // Remove old-extension original only after the new file is safely committed
         await fs.promises.unlink(item.absolutePath);
-        await fs.promises.rename(tmpPath, outPath);
       } else if (inPlace) {
-        const tmpPath = `${item.absolutePath}.deskew.tmp`;
-        await deskewSingleImage(item.absolutePath, tmpPath, {
+        await deskewSingleImage(item.absolutePath, item.absolutePath, {
           angle,
           cropMode,
           outputFormat,
         });
-        await fs.promises.unlink(item.absolutePath);
-        await fs.promises.rename(tmpPath, item.absolutePath);
       } else {
         await deskewSingleImage(item.absolutePath, outPath, {
           angle,
@@ -740,10 +926,13 @@ async function deskewBatch({
       errors.push({ file: rel, error: e.message });
       failed++;
 
-      // Copy original if not in-place
-      if (!inPlace) {
+      // Copy original if not in-place (only when output target is safe & not a symlink)
+      if (!inPlace && outPath) {
         try {
+          await assertSafeInputFile(item.absolutePath);
+          await assertSafeOutputTarget(outPath);
           await fs.promises.mkdir(path.dirname(outPath), { recursive: true });
+          await assertSafeOutputTarget(outPath);
           await fs.promises.copyFile(item.absolutePath, outPath);
         } catch (copyErr) {
           logger.error(`Failed to copy fallback ${rel}:`, copyErr.message);

@@ -3,7 +3,7 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
-const { BaseConnectorService } = require('./BaseConnectorService');
+const { BaseConnectorService } = require('../../platform/connectors/base/BaseConnectorService');
 
 // Mock concrete implementation for testing
 class MockConnectorService extends BaseConnectorService {

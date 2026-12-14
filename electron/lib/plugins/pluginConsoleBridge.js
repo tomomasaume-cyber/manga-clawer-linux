@@ -5,6 +5,10 @@
  * Registered from main once BrowserWindow exists.
  */
 
+const MAX_CONSOLE_ARGS = 32;
+const MAX_CONSOLE_LINE_LENGTH = 4096;
+const MAX_PLUGIN_ID_LENGTH = 128;
+
 /** @type {null | ((payload: { pluginId: string, level: string, line: string, t: number }) => void)} */
 let send_payload = null;
 
@@ -20,8 +24,8 @@ function setPluginConsoleSender(fn) {
  * @returns {string}
  */
 function formatPluginConsoleArgs(args) {
-  const list = Array.isArray(args) ? args : [];
-  return list
+  const list = Array.isArray(args) ? args.slice(0, MAX_CONSOLE_ARGS) : [];
+  const line = list
     .map((a) => {
       if (a === null || a === undefined) return String(a);
       if (typeof a === 'string') return a;
@@ -30,10 +34,18 @@ function formatPluginConsoleArgs(args) {
       try {
         return JSON.stringify(a);
       } catch {
-        return String(a);
+        try {
+          return String(a);
+        } catch {
+          return '[Unserializable]';
+        }
       }
     })
     .join(' ');
+  if (line.length > MAX_CONSOLE_LINE_LENGTH) {
+    return `${line.slice(0, MAX_CONSOLE_LINE_LENGTH)}… [truncated]`;
+  }
+  return line;
 }
 
 /**
@@ -43,7 +55,9 @@ function formatPluginConsoleArgs(args) {
  */
 function emitPluginConsole(pluginId, level, args) {
   if (!send_payload) return;
-  const id = String(pluginId || '').trim() || 'plugin';
+  const rawId = typeof pluginId === 'string' ? pluginId : String(pluginId || '');
+  const cleanId = rawId.replace(/[\x00-\x1f]/g, '').trim().slice(0, MAX_PLUGIN_ID_LENGTH);
+  const id = cleanId || 'plugin';
   const lev = level === 'error' || level === 'warn' ? level : 'info';
   const line = formatPluginConsoleArgs(args);
   try {
@@ -57,4 +71,6 @@ module.exports = {
   setPluginConsoleSender,
   emitPluginConsole,
   formatPluginConsoleArgs,
+  MAX_CONSOLE_ARGS,
+  MAX_CONSOLE_LINE_LENGTH,
 };

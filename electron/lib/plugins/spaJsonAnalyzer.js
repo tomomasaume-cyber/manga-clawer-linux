@@ -3,6 +3,8 @@
  * Zero Electron runtime dependencies — safe for fast unit tests and shared usage.
  */
 
+'use strict';
+
 const cheerio = require('cheerio');
 const { isValidImgSrc } = require('../download/connector/htmlConnectorUtils');
 
@@ -10,6 +12,74 @@ const NEGATIVE_ARRAY_PATH_RE = /\b(genre|genres|tag|tags|category|categories|com
 const POSITIVE_CHAPTER_PATH_RE = /\b(chapter|chapters|chap|chaps|episode|episodes|ep|list|items|records|rows|results|data)\b/i;
 const IMAGE_URL_HINT_RE = /\.(jpe?g|png|webp|avif|gif)(\?|$|#)|googleusercontent\.com\/|ggpht\.com\/|\/(uploads?|images?|imgs?|pages?|chapters?)\//i;
 const EXCLUDED_IMG_RE = /(\/icon|\/logo|\/avatar|avatar\.|loading\.|noavatar|\/template\/|favicon|\/ads\/|\/ad\/|advertisement|blogspot\.com|bp\.blogspot)/i;
+
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const DISALLOWED_JSON_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const MAX_HTML_CHARS = 5 * 1024 * 1024;
+const MAX_SCRIPT_JSON_CHARS = 2 * 1024 * 1024;
+const MAX_WALK_NODES = 10000;
+const MAX_CANDIDATE_ARRAYS = 500;
+const MAX_EXTRACTED_CHAPTERS = 5000;
+const MAX_EXTRACTED_IMAGES = 1000;
+const MAX_RENDERED_LINKS = 500;
+const MAX_EMBEDDED_CANDIDATES = 20;
+
+function isPrivateIpv4Parts(a, b) {
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  return false;
+}
+
+function isPrivateOrUnsafeHost(host) {
+  let h = String(host || '').trim().toLowerCase();
+  if (!h) return true;
+  if (h.startsWith('[') && h.endsWith(']')) h = h.slice(1, -1);
+  if (h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.internal')) {
+    return true;
+  }
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(h)) {
+    const parts = h.split('.').map(Number);
+    if (parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+    return isPrivateIpv4Parts(parts[0], parts[1]);
+  }
+  if (h.startsWith('::ffff:')) {
+    const rest = h.slice(7);
+    if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(rest)) {
+      const parts = rest.split('.').map(Number);
+      if (parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+      return isPrivateIpv4Parts(parts[0], parts[1]);
+    }
+    const hexMatch = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(rest);
+    if (hexMatch) {
+      const hi = parseInt(hexMatch[1], 16);
+      const a = (hi >> 8) & 0xff;
+      const b = hi & 0xff;
+      return isPrivateIpv4Parts(a, b);
+    }
+    return true;
+  }
+  if (h === '::1' || h === '::' || h === '0:0:0:0:0:0:0:1' || h === '0:0:0:0:0:0:0:0') return true;
+  if (h.includes(':')) {
+    if (/^(?:fc|fd|fe[89ab])[0-9a-f]{0,2}:/i.test(h)) return true;
+    return true;
+  }
+  return false;
+}
+
+function isHttpUrl(raw) {
+  if (typeof raw !== 'string' || CONTROL_CHAR_RE.test(raw)) return false;
+  try {
+    const u = new URL(raw.trim());
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+    if (u.username || u.password) return false;
+    return Boolean(u.hostname) && !isPrivateOrUnsafeHost(u.hostname);
+  } catch {
+    return false;
+  }
+}
 
 function getByPath(obj, dotPath) {
   if (!obj || typeof obj !== 'object' || !dotPath) return undefined;
@@ -30,14 +100,15 @@ function getByPath(obj, dotPath) {
  * @returns {Array<{ sourceType: string, selector: string, data: any }>}
  */
 function extractEmbeddedStateJson(html) {
-  if (!html || typeof html !== 'string') return [];
+  if (!html || typeof html !== 'string' || html.length > MAX_HTML_CHARS) return [];
   const $ = cheerio.load(html);
   const results = [];
   const seenRaw = new Set();
 
   const tryPush = (sourceType, selector, rawText) => {
+    if (results.length >= MAX_EMBEDDED_CANDIDATES) return;
     const trimmed = String(rawText || '').trim();
-    if (!trimmed || trimmed.length < 15 || seenRaw.has(trimmed)) return;
+    if (!trimmed || trimmed.length < 15 || trimmed.length > MAX_SCRIPT_JSON_CHARS || seenRaw.has(trimmed)) return;
     if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return;
     try {
       const parsed = JSON.parse(trimmed);
@@ -66,7 +137,7 @@ function extractEmbeddedStateJson(html) {
   // 3. Strict JSON window.__NUXT__ / __INITIAL_STATE__ assignments
   $('script:not([src])').each((_, el) => {
     const text = ($(el).html() || $(el).text() || '').trim();
-    if (!text) return;
+    if (!text || text.length > MAX_SCRIPT_JSON_CHARS) return;
     const m = /(?:window\.)?(__NUXT__|__INITIAL_STATE__|__PRELOADED_STATE__)\s*=\s*(\{[\s\S]*\})\s*;?\s*$/.exec(text);
     if (m) {
       tryPush(m[1], `script:${m[1]}`, m[2]);
@@ -79,11 +150,14 @@ function extractEmbeddedStateJson(html) {
 function walkArrays(root, maxDepth = 8) {
   const found = [];
   const visited = new Set();
+  let visitedCount = 0;
 
   function visit(node, curPath, depth, parentObj, parentKey) {
     if (!node || typeof node !== 'object' || depth > maxDepth) return;
+    if (visitedCount >= MAX_WALK_NODES || found.length >= MAX_CANDIDATE_ARRAYS) return;
     if (visited.has(node)) return;
     visited.add(node);
+    visitedCount += 1;
 
     if (Array.isArray(node)) {
       if (node.length > 0) {
@@ -93,6 +167,8 @@ function walkArrays(root, maxDepth = 8) {
     }
 
     for (const key of Object.keys(node)) {
+      if (DISALLOWED_JSON_KEYS.has(key)) continue;
+      if (visitedCount >= MAX_WALK_NODES || found.length >= MAX_CANDIDATE_ARRAYS) break;
       const val = node[key];
       if (!val || typeof val !== 'object') continue;
       const nextPath = curPath ? `${curPath}.${key}` : key;
@@ -119,6 +195,7 @@ function findPaginationHints(root, arrayPath) {
   for (const scope of scopes) {
     if (!scope.obj || typeof scope.obj !== 'object') continue;
     for (const tk of totalKeys) {
+      if (!Object.prototype.hasOwnProperty.call(scope.obj, tk)) continue;
       const v = Number(scope.obj[tk]);
       if (Number.isFinite(v) && v >= 1 && !hints.totalPagesPath) {
         hints.totalPagesPath = scope.prefix ? `${scope.prefix}.${tk}` : tk;
@@ -126,9 +203,11 @@ function findPaginationHints(root, arrayPath) {
       }
     }
     for (const nc of nestedContainers) {
+      if (!Object.prototype.hasOwnProperty.call(scope.obj, nc)) continue;
       const sub = scope.obj[nc];
       if (sub && typeof sub === 'object') {
         for (const tk of totalKeys) {
+          if (!Object.prototype.hasOwnProperty.call(sub, tk)) continue;
           const v = Number(sub[tk]);
           if (Number.isFinite(v) && v >= 1 && !hints.totalPagesPath) {
             hints.totalPagesPath = scope.prefix ? `${scope.prefix}.${nc}.${tk}` : `${nc}.${tk}`;
@@ -138,7 +217,7 @@ function findPaginationHints(root, arrayPath) {
       }
     }
     for (const nk of nextKeys) {
-      if (scope.obj[nk] !== undefined && !hints.nextPagePath) {
+      if (Object.prototype.hasOwnProperty.call(scope.obj, nk) && scope.obj[nk] !== undefined && !hints.nextPagePath) {
         hints.nextPagePath = scope.prefix ? `${scope.prefix}.${nk}` : nk;
       }
     }
@@ -301,8 +380,11 @@ function findChapterArrayInJson(json, mangaUrl, renderedLinks = []) {
   const seen = new Set();
 
   for (const item of best.entry.array) {
+    if (chapters.length >= MAX_EXTRACTED_CHAPTERS) break;
     if (!item || typeof item !== 'object') continue;
-    let rawUrl = best.urlField && item[best.urlField] != null ? String(item[best.urlField]).trim() : '';
+    const rawFieldVal = best.urlField && item[best.urlField] != null ? String(item[best.urlField]) : '';
+    if (rawFieldVal && CONTROL_CHAR_RE.test(rawFieldVal)) continue;
+    let rawUrl = rawFieldVal.trim();
     if (!rawUrl && best.chapterUrlTemplate) {
       rawUrl = best.chapterUrlTemplate
         .replace(/\{mangaSlug\}/g, mangaSlug)
@@ -310,7 +392,7 @@ function findChapterArrayInJson(json, mangaUrl, renderedLinks = []) {
         .replace(/\{chapterSlug\}/g, best.slugField && item[best.slugField] != null ? String(item[best.slugField]).trim() : '')
         .replace(/\{chapterId\}/g, best.idField && item[best.idField] != null ? String(item[best.idField]).trim() : '');
     }
-    if (!rawUrl) continue;
+    if (!rawUrl || CONTROL_CHAR_RE.test(rawUrl)) continue;
 
     let fullUrl;
     try {
@@ -318,7 +400,7 @@ function findChapterArrayInJson(json, mangaUrl, renderedLinks = []) {
     } catch {
       continue;
     }
-    if (!fullUrl || seen.has(fullUrl)) continue;
+    if (!fullUrl || !isHttpUrl(fullUrl) || seen.has(fullUrl)) continue;
     seen.add(fullUrl);
 
     let title = best.titleField && item[best.titleField] != null ? String(item[best.titleField]).trim() : '';
@@ -361,8 +443,9 @@ function findImagePrefix(root, arrayPath, firstRawPath) {
   for (const scope of scopes) {
     if (!scope.obj || typeof scope.obj !== 'object') continue;
     for (const pk of prefixKeys) {
+      if (!Object.prototype.hasOwnProperty.call(scope.obj, pk)) continue;
       const val = scope.obj[pk];
-      if (typeof val === 'string' && /^https?:\/\//i.test(val.trim())) {
+      if (typeof val === 'string' && isHttpUrl(val)) {
         return {
           prefixPath: scope.prefix ? `${scope.prefix}.${pk}` : pk,
           prefixValue: val.trim().replace(/\/+$/, ''),
@@ -430,7 +513,10 @@ function findImageArrayInJson(json, chapterUrl = '') {
   const images = [];
   const seen = new Set();
   for (const item of best.entry.array) {
-    const raw = best.imageField ? String(item?.[best.imageField] || '').trim() : String(item || '').trim();
+    if (images.length >= MAX_EXTRACTED_IMAGES) break;
+    const rawField = best.imageField ? String(item?.[best.imageField] || '') : String(item || '');
+    if (rawField && CONTROL_CHAR_RE.test(rawField)) continue;
+    const raw = rawField.trim();
     if (!raw || EXCLUDED_IMG_RE.test(raw)) continue;
     let resolved = '';
     if (prefixValue && !/^https?:\/\//i.test(raw) && !raw.startsWith('//')) {
@@ -444,7 +530,7 @@ function findImageArrayInJson(json, chapterUrl = '') {
     } else {
       resolved = raw.startsWith('//') ? `https:${raw}` : raw;
     }
-    if (!resolved || seen.has(resolved)) continue;
+    if (!resolved || !isHttpUrl(resolved) || seen.has(resolved)) continue;
     seen.add(resolved);
     images.push(resolved);
   }
@@ -464,10 +550,16 @@ function findImageArrayInJson(json, chapterUrl = '') {
  * Detect same-manga chapter pagination in HTML (e.g., ?page=2, /page/2/, .pagination a).
  */
 function detectHtmlChapterPagination($, mangaUrl) {
+  if (typeof $ !== 'function' || typeof mangaUrl !== 'string') {
+    return { detected: false };
+  }
   let base;
   try {
     base = new URL(mangaUrl);
   } catch {
+    return { detected: false };
+  }
+  if ((base.protocol !== 'http:' && base.protocol !== 'https:') || !base.hostname) {
     return { detected: false };
   }
 
@@ -480,15 +572,19 @@ function detectHtmlChapterPagination($, mangaUrl) {
   let paginationType = null;
   let maxPagesDetected = 1;
 
-  $links.each((_, el) => {
-    const href = ($(el).attr('href') || '').trim();
-    if (!href || href.startsWith('#') || href.startsWith('javascript:')) return;
+  $links.each((idx, el) => {
+    if (idx >= MAX_RENDERED_LINKS) return false;
+    const rawHref = $(el).attr('href') || '';
+    if (CONTROL_CHAR_RE.test(rawHref)) return;
+    const href = rawHref.trim();
+    if (!href || href.startsWith('#') || /^(?:javascript|data|vbscript):/i.test(href)) return;
     let target;
     try {
       target = new URL(href, mangaUrl);
     } catch {
       return;
     }
+    if (target.protocol !== 'http:' && target.protocol !== 'https:') return;
     if (target.hostname !== base.hostname) return;
 
     const targetNormPath = target.pathname.replace(/\/+$/, '');
@@ -497,7 +593,7 @@ function detectHtmlChapterPagination($, mangaUrl) {
     if (targetNormPath === baseNormPath) {
       for (const key of ['page', 'p', 'trang', 'paged', 'chap_page']) {
         const val = target.searchParams.get(key);
-        const num = val ? parseInt(val, 10) : NaN;
+        const num = val && /^\d+$/.test(val) ? parseInt(val, 10) : NaN;
         if (Number.isFinite(num) && num >= 2 && num <= 500) {
           if (num > maxPagesDetected) maxPagesDetected = num;
           if (!bestTemplate) {
@@ -572,6 +668,8 @@ function parameterizeUrlWithSource(apiUrl, sourceUrl, slugPlaceholder, idPlaceho
  * Parameterize an observed manga chapters API URL into a reusable template + pagination descriptor.
  */
 function inferApiUrlTemplate(apiUrlPage1, mangaUrl, apiUrlPage2 = null) {
+  if (!isHttpUrl(apiUrlPage1)) return null;
+  if (apiUrlPage2 && !isHttpUrl(apiUrlPage2)) apiUrlPage2 = null;
   let tpl = parameterizeUrlWithSource(apiUrlPage1, mangaUrl, '{mangaSlug}', '{mangaId}');
   let paginated = false;
   let paginationType = null;
@@ -644,6 +742,7 @@ function inferApiUrlTemplate(apiUrlPage1, mangaUrl, apiUrlPage2 = null) {
 }
 
 function inferChapterApiUrlTemplate(apiUrl, chapterUrl) {
+  if (!isHttpUrl(apiUrl)) return null;
   const urlTemplate = parameterizeUrlWithSource(apiUrl, chapterUrl, '{chapterSlug}', '{chapterId}');
   return { urlTemplate };
 }
@@ -656,4 +755,6 @@ module.exports = {
   detectHtmlChapterPagination,
   inferApiUrlTemplate,
   inferChapterApiUrlTemplate,
+  MAX_HTML_CHARS,
+  MAX_WALK_NODES,
 };

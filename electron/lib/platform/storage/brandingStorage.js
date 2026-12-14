@@ -6,18 +6,86 @@
  */
 'use strict';
 
+const crypto = require('crypto');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { app, nativeImage } = require('electron');
 
 const DEFAULT_APP_NAME = 'Sưu Tầm Ebook Truyện Tranh';
 const DEFAULT_ICON_TYPE = 'app'; // 'app' | 'electron' | 'custom'
+const MAX_APP_NAME_LENGTH = 120;
+const MAX_ICON_BYTES = 5 * 1024 * 1024;
+const MAX_CONFIG_BYTES = 64 * 1024;
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+const DARWIN_SYSTEM_SYMLINK_PARENTS = new Set(['/var', '/tmp', '/etc']);
+
+function hasUnsafeParentDir(targetPath) {
+  let cur = path.dirname(path.resolve(targetPath));
+  while (true) {
+    if (!((process.platform === 'darwin' || os.type() === 'Darwin') && DARWIN_SYSTEM_SYMLINK_PARENTS.has(cur))) {
+      try {
+        const st = fs.lstatSync(cur);
+        if (st.isSymbolicLink() || !st.isDirectory()) return true;
+      } catch (err) {
+        if (!err || err.code !== 'ENOENT') return true;
+      }
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return false;
+}
+
+function isSymlinkSync(targetPath) {
+  try {
+    return fs.lstatSync(targetPath).isSymbolicLink();
+  } catch (_) {
+    return false;
+  }
+}
+
+function ensureSafeDirSync(dirPath, errMsg = 'Refusing to write branding file through symbolic link') {
+  if (hasUnsafeParentDir(dirPath)) {
+    throw new Error(errMsg);
+  }
+  let st = null;
+  try {
+    st = fs.lstatSync(dirPath);
+  } catch (err) {
+    if (!err || err.code !== 'ENOENT') throw err;
+  }
+  if (st) {
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(errMsg);
+    }
+    return;
+  }
+  fs.mkdirSync(dirPath, { recursive: true });
+  const created = fs.lstatSync(dirPath);
+  if (hasUnsafeParentDir(dirPath) || created.isSymbolicLink() || !created.isDirectory()) {
+    throw new Error(errMsg);
+  }
+}
+
+function sanitizeAppName(raw) {
+  if (typeof raw !== 'string') return DEFAULT_APP_NAME;
+  return raw.replace(/[\u0000-\u001f\u007f]/g, '').slice(0, MAX_APP_NAME_LENGTH);
+}
+
+function isWithinDir(rootDir, candidatePath) {
+  const rootAbs = path.resolve(rootDir);
+  const candAbs = path.resolve(candidatePath);
+  const a = process.platform === 'win32' ? rootAbs.toLowerCase() : rootAbs;
+  const b = process.platform === 'win32' ? candAbs.toLowerCase() : candAbs;
+  const rel = path.relative(a, b);
+  return Boolean(rel) && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
 
 function getBrandingDir() {
   const dir = path.join(app.getPath('userData'), 'branding');
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
+  ensureSafeDirSync(dir, 'Refusing to access symlinked or non-directory branding folder');
   return dir;
 }
 
@@ -51,29 +119,80 @@ function getDefaultElectronIconPath() {
   return devPath;
 }
 
+function readRawConfigSafe(configFile) {
+  if (typeof configFile !== 'string' || hasUnsafeParentDir(configFile) || isSymlinkSync(path.dirname(configFile))) return {};
+  try {
+    const st = fs.lstatSync(configFile);
+    if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_CONFIG_BYTES) {
+      return {};
+    }
+    const parsed = JSON.parse(fs.readFileSync(configFile, 'utf8'));
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed;
+    }
+  } catch (_) {
+    /* ignore malformed or missing branding config */
+  }
+  return {};
+}
+
+function writeFileAtomicSync(targetPath, data, encoding) {
+  if (typeof targetPath !== 'string' || CONTROL_CHAR_RE.test(targetPath) || !targetPath.trim()) {
+    throw new Error('Invalid branding target path');
+  }
+  const cleanTargetPath = path.resolve(targetPath.trim());
+  const dir = path.dirname(cleanTargetPath);
+  if (hasUnsafeParentDir(cleanTargetPath) || isSymlinkSync(cleanTargetPath)) {
+    throw new Error('Refusing to write branding file through symbolic link');
+  }
+  ensureSafeDirSync(dir, 'Refusing to write branding file through symbolic link');
+  const suffix = `${process.pid}-${Date.now()}-${crypto.randomBytes(6).toString('hex')}`;
+  const tempPath = `${cleanTargetPath}.tmp-${suffix}`;
+  let tmpCreated = false;
+  try {
+    const writeOpts = encoding
+      ? { encoding, mode: 0o600, flag: 'wx' }
+      : { mode: 0o600, flag: 'wx' };
+    fs.writeFileSync(tempPath, data, writeOpts);
+    tmpCreated = true;
+    if (hasUnsafeParentDir(cleanTargetPath) || isSymlinkSync(cleanTargetPath)) {
+      throw new Error('Refusing to write branding file through symbolic link');
+    }
+    fs.renameSync(tempPath, cleanTargetPath);
+  } catch (err) {
+    if (tmpCreated && !isSymlinkSync(tempPath)) {
+      try {
+        if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath);
+      } catch (_) {
+        /* ignore cleanup error */
+      }
+    }
+    throw err;
+  }
+}
+
 /**
  * Đọc cấu hình thương hiệu hiện tại.
  */
 function getBrandingConfig() {
+  const brandingDir = getBrandingDir();
   const configFile = getConfigFile();
-  let raw = {};
-  if (fs.existsSync(configFile)) {
-    try {
-      raw = JSON.parse(fs.readFileSync(configFile, 'utf8'));
-    } catch (_) {
-      raw = {};
-    }
-  }
+  const raw = readRawConfigSafe(configFile);
 
-  const appName = typeof raw.appName === 'string' ? raw.appName : DEFAULT_APP_NAME;
+  const appName = sanitizeAppName(raw.appName);
   const iconType = ['app', 'electron', 'custom'].includes(raw.iconType) ? raw.iconType : DEFAULT_ICON_TYPE;
-  const customIconExists = fs.existsSync(getCustomIconFile());
+  const customIconFile = getCustomIconFile();
 
+  let customIconExists = false;
   let customIconDataUrl = null;
-  if (customIconExists) {
+  if (!isSymlinkSync(brandingDir)) {
     try {
-      const buf = fs.readFileSync(getCustomIconFile());
-      customIconDataUrl = `data:image/png;base64,${buf.toString('base64')}`;
+      const st = fs.lstatSync(customIconFile);
+      if (!st.isSymbolicLink() && st.isFile() && st.size > 0 && st.size <= MAX_ICON_BYTES) {
+        customIconExists = true;
+        const buf = fs.readFileSync(customIconFile);
+        customIconDataUrl = `data:image/png;base64,${buf.toString('base64')}`;
+      }
     } catch (_) {}
   }
 
@@ -115,30 +234,29 @@ function getBrandingConfig() {
  * @param {Buffer} [param0.iconBuffer] - Buffer ảnh custom upload
  * @param {boolean} [param0.showTitleBarIcon] - Hiển thị icon trên TitleBar hay không
  */
-function saveBrandingConfig({ appName, iconType, iconBuffer, showTitleBarIcon }) {
-  const finalAppName = typeof appName === 'string' ? appName : DEFAULT_APP_NAME;
+function saveBrandingConfig(input) {
+  const { appName, iconType, iconBuffer, showTitleBarIcon } =
+    input && typeof input === 'object' ? input : {};
+  const finalAppName = sanitizeAppName(appName);
   let finalIconType = ['app', 'electron', 'custom'].includes(iconType) ? iconType : DEFAULT_ICON_TYPE;
 
   const configFile = getConfigFile();
-  let existingRaw = {};
-  if (fs.existsSync(configFile)) {
-    try {
-      existingRaw = JSON.parse(fs.readFileSync(configFile, 'utf8'));
-    } catch (_) {}
-  }
+  const existingRaw = readRawConfigSafe(configFile);
 
   const finalShowTitleBarIcon =
     showTitleBarIcon !== undefined
       ? Boolean(showTitleBarIcon)
       : (typeof existingRaw.showTitleBarIcon === 'boolean' ? existingRaw.showTitleBarIcon : true);
 
-  if (iconBuffer && Buffer.isBuffer(iconBuffer)) {
+  if (Buffer.isBuffer(iconBuffer) && iconBuffer.length > 0 && iconBuffer.length <= MAX_ICON_BYTES) {
     try {
       const img = nativeImage.createFromBuffer(iconBuffer);
       if (!img.isEmpty()) {
         const pngBuf = img.toPNG();
-        fs.writeFileSync(getCustomIconFile(), pngBuf);
-        finalIconType = 'custom';
+        if (Buffer.isBuffer(pngBuf) && pngBuf.length > 0 && pngBuf.length <= MAX_ICON_BYTES) {
+          writeFileAtomicSync(getCustomIconFile(), pngBuf);
+          finalIconType = 'custom';
+        }
       }
     } catch (err) {
       console.error('[brandingStorage] Failed to save custom icon:', err);
@@ -152,34 +270,59 @@ function saveBrandingConfig({ appName, iconType, iconBuffer, showTitleBarIcon })
     updatedAt: new Date().toISOString(),
   };
 
-  fs.writeFileSync(configFile, JSON.stringify(config, null, 2), 'utf8');
+  writeFileAtomicSync(configFile, JSON.stringify(config, null, 2), 'utf8');
   return getBrandingConfig();
+}
+
+function unlinkRegularFileSync(filePath) {
+  try {
+    if (hasUnsafeParentDir(filePath)) return;
+    const st = fs.lstatSync(filePath);
+    if (!st.isSymbolicLink() && st.isFile()) {
+      fs.unlinkSync(filePath);
+    }
+  } catch (_) {}
 }
 
 /**
  * Khôi phục cấu hình về mặc định.
  */
 function resetBrandingConfig() {
-  const configFile = getConfigFile();
-  const customIcon = getCustomIconFile();
-  if (fs.existsSync(configFile)) {
-    try { fs.unlinkSync(configFile); } catch (_) {}
+  const brandingDir = getBrandingDir();
+  if (isSymlinkSync(brandingDir)) {
+    return getBrandingConfig();
   }
-  if (fs.existsSync(customIcon)) {
-    try { fs.unlinkSync(customIcon); } catch (_) {}
-  }
+  unlinkRegularFileSync(getConfigFile());
+  unlinkRegularFileSync(getCustomIconFile());
   return getBrandingConfig();
 }
 
 /**
  * Phân giải nativeImage cho Electron BrowserWindow / Dock.
  */
-function resolveNativeIcon(config = getBrandingConfig()) {
-  const { iconType, customIconPath } = config;
+function resolveNativeIcon(config) {
+  const resolvedConfig = config && typeof config === 'object' ? config : getBrandingConfig();
+  const { iconType, customIconPath } = resolvedConfig;
 
-  if (iconType === 'custom' && customIconPath && fs.existsSync(customIconPath)) {
-    const img = nativeImage.createFromPath(customIconPath);
-    if (!img.isEmpty()) return img;
+  const brandingDir = getBrandingDir();
+  if (
+    iconType === 'custom' &&
+    typeof customIconPath === 'string' &&
+    !CONTROL_CHAR_RE.test(customIconPath) &&
+    !isSymlinkSync(brandingDir) &&
+    isWithinDir(brandingDir, customIconPath)
+  ) {
+    try {
+      const st = fs.lstatSync(customIconPath);
+      if (!st.isSymbolicLink() && st.isFile() && st.size > 0 && st.size <= MAX_ICON_BYTES) {
+        const realBrandingDir = fs.realpathSync(brandingDir);
+        const realIconPath = fs.realpathSync(customIconPath);
+        if (isWithinDir(realBrandingDir, realIconPath)) {
+          const img = nativeImage.createFromPath(realIconPath);
+          if (!img.isEmpty()) return img;
+        }
+      }
+    } catch (_) {}
   }
 
   if (iconType === 'electron') {
@@ -204,6 +347,9 @@ function resolveNativeIcon(config = getBrandingConfig()) {
 module.exports = {
   DEFAULT_APP_NAME,
   DEFAULT_ICON_TYPE,
+  MAX_APP_NAME_LENGTH,
+  MAX_ICON_BYTES,
+  MAX_CONFIG_BYTES,
   getBrandingConfig,
   saveBrandingConfig,
   resetBrandingConfig,

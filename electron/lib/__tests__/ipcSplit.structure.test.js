@@ -37,6 +37,11 @@ const CHANNEL_MAP = {
     'branding:reset',
     'branding:pickIconFile',
     'dialog:selectDirectory',
+    'diagnostics:exportBundle',
+    'diagnostics:getInfo',
+    'diagnostics:openLogsFolder',
+    'system:getTraySettings',
+    'system:setTraySettings',
     'update:check',
     'update:download',
     'update:install',
@@ -52,6 +57,7 @@ const CHANNEL_MAP = {
     'manga:readLocalChapterImage',
     'manga:checkChapterSubfolders',
     'manga:fetchRemoteImageAsDataUrl',
+    'manga:filterExistingPaths',
   ],
   'reader.js': [
     'manga:listCbzInDirectory',
@@ -72,6 +78,8 @@ const CHANNEL_MAP = {
     'cache:clear',
   ],
   'download.js': [
+    'download:getBandwidthLimit',
+    'download:setBandwidthLimit',
     'manga:abortDownload',
     'app:listConnectors',
     'app:testConnector',
@@ -205,6 +213,20 @@ function list_ipc_channels(source_text) {
   );
 }
 
+function collect_feature_source(file_name) {
+  const file_path = path.join(REPO_ROOT, 'electron/ipc', file_name);
+  let combined = fs.readFileSync(file_path, 'utf8');
+  const sub_dir = path.join(REPO_ROOT, 'electron/ipc', path.basename(file_name, '.js'));
+  if (fs.existsSync(sub_dir) && fs.statSync(sub_dir).isDirectory()) {
+    for (const entry of fs.readdirSync(sub_dir)) {
+      if (entry.endsWith('.js')) {
+        combined += `\n${fs.readFileSync(path.join(sub_dir, entry), 'utf8')}`;
+      }
+    }
+  }
+  return combined;
+}
+
 describe('electron IPC split', () => {
   it('exports registerAllIpc from electron/ipc/index.js', () => {
     const index_source = read_repo_file('electron/ipc/index.js');
@@ -223,7 +245,7 @@ describe('electron IPC split', () => {
     for (const [file_name, expected_channels] of Object.entries(CHANNEL_MAP)) {
       const file_path = path.join(REPO_ROOT, 'electron/ipc', file_name);
       if (!fs.existsSync(file_path)) continue;
-      const file_channels = list_ipc_channels(fs.readFileSync(file_path, 'utf8'));
+      const file_channels = list_ipc_channels(collect_feature_source(file_name));
       expect(file_channels.sort()).toEqual([...expected_channels].sort());
       for (const channel_name of expected_channels) {
         expect(main_channels).not.toContain(channel_name);

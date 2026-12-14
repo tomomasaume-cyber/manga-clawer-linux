@@ -6,6 +6,36 @@ const {
   getImageRefererForUrl,
   CUUTRUYEN_IMAGE_REFERER,
 } = require('../../../download/connector/connectorReferer');
+
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+
+function isSymlinkSync(targetPath) {
+  try {
+    return fs.lstatSync(targetPath).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+function ensureSafeDirSync(dirPath) {
+  let st = null;
+  try {
+    st = fs.lstatSync(dirPath);
+  } catch (err) {
+    if (!err || err.code !== 'ENOENT') throw err;
+  }
+  if (st) {
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error('Refusing symlink or non-directory output folder');
+    }
+    return;
+  }
+  fs.mkdirSync(dirPath, { recursive: true });
+  const created = fs.lstatSync(dirPath);
+  if (created.isSymbolicLink() || !created.isDirectory()) {
+    throw new Error('Refusing symlink or non-directory output folder');
+  }
+}
 /** Domain chính: cuutruyen.net; nettrom/hetcuutruyen là mirror fallback. */
 const CUUTRUYEN_SITE_CONFIG = [
   { origin: 'https://cuutruyen.net', apiBase: 'https://cuutruyen.net/api/v2' },
@@ -309,27 +339,47 @@ async function downloadImageBytes(imageUrl) {
 }
 
 async function downloadAndDescramble(pageInfo) {
-  const { index, imageUrl: rawImageUrl, drmData, filePath } = pageInfo;
-  const imageUrl = rewriteCuuTruyenImageUrl(rawImageUrl);
+  if (!pageInfo || typeof pageInfo !== 'object') return false;
+  const { imageUrl: rawImageUrl, drmData, filePath } = pageInfo;
+  if (
+    typeof rawImageUrl !== 'string' ||
+    CONTROL_CHAR_RE.test(rawImageUrl) ||
+    !rawImageUrl.trim() ||
+    typeof filePath !== 'string' ||
+    CONTROL_CHAR_RE.test(filePath) ||
+    !filePath.trim()
+  ) {
+    return false;
+  }
+  const cleanFilePath = filePath.trim();
+  try {
+    const existing = fs.lstatSync(cleanFilePath);
+    if (existing.isSymbolicLink() || existing.isDirectory()) return false;
+  } catch (err) {
+    if (!err || err.code !== 'ENOENT') return false;
+  }
+  const imageUrl = rewriteCuuTruyenImageUrl(rawImageUrl.trim());
   try {
     const imageBytes = await downloadImageBytes(imageUrl);
     if (!imageBytes || imageBytes.length === 0) return false;
 
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    ensureSafeDirSync(path.dirname(cleanFilePath));
+    if (isSymlinkSync(cleanFilePath)) return false;
 
     if (drmData == null || String(drmData).trim() === '') {
-      fs.writeFileSync(filePath, imageBytes);
+      fs.writeFileSync(cleanFilePath, imageBytes);
       return true;
     }
 
     const descrambleData = decryptDrmData(drmData);
     if (descrambleData == null || !descrambleData.startsWith('#v4|')) {
-      fs.writeFileSync(filePath, imageBytes);
+      fs.writeFileSync(cleanFilePath, imageBytes);
       return true;
     }
 
     const jpegBuffer = await runStripDescramble(imageBytes, descrambleData);
-    fs.writeFileSync(filePath, jpegBuffer);
+    if (isSymlinkSync(cleanFilePath)) return false;
+    fs.writeFileSync(cleanFilePath, jpegBuffer);
     return true;
   } catch (e) {
     return false;
